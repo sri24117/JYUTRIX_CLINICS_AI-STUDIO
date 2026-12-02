@@ -355,13 +355,29 @@ function dayFromText(text: string, clinic: Clinic): string {
   return today;
 }
 
-function approvedFaq(clinic: Clinic, text: string): string | null {
-  const clean = (s: string) =>
-    s
-      .toLowerCase()
-      .replace(/[^a-z0-9\s]/g, " ")
-      .split(/\s+/)
-      .filter((w) => w.length > 2);
+// Everyday words that say nothing about the topic. Without this, "Do you have dialysis" matched an FAQ
+// titled "Do you have parking" because "you" and "have" were enough to reach the 50% overlap.
+const FAQ_FILLER = new Set(
+  (
+    "the and for with from you your yours are was were not but all any can could would should will may " +
+    "what which who whom when where why how this that these those there here have has had does did " +
+    "about tell give want need please kindly our ours get got let know like also just very much many " +
+    "some more most than then them they their its his her him she"
+  ).split(" "),
+);
+
+function faqWords(s: string): string[] {
+  return s
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter((w) => w.length > 2 && !FAQ_FILLER.has(w))
+    // "camps" and "camp", "doctors" and "doctor" should count as the same word
+    .map((w) => (w.length > 3 && w.endsWith("s") && !w.endsWith("ss") ? w.slice(0, -1) : w));
+}
+
+export function approvedFaq(clinic: Clinic, text: string): string | null {
+  const clean = faqWords;
   const queryWords = new Set(clean(text));
   if (queryWords.size === 0) return null;
   let bestAnswer: string | null = null;
@@ -380,6 +396,17 @@ function approvedFaq(clinic: Clinic, text: string): string | null {
     }
   }
   return bestAnswer;
+}
+
+// One fee for the clinic, or the full list when the active services are priced differently
+// (for example a discounted card-holder visit and a regular visit).
+export function feeReply(clinic: Clinic): string {
+  const active = ensureCatalog(clinic).services.filter((s) => s.active);
+  if (active.length > 1 && new Set(active.map((s) => s.fee)).size > 1) {
+    const lines = active.slice(0, 8).map((s) => `• ${s.name}: Rs ${s.fee}`);
+    return `Consultation fees:\n${lines.join("\n")}\nTreatment prices require clinic confirmation. Reply BOOK or STAFF.`;
+  }
+  return `Consultation fee is Rs ${clinic.fee}. Treatment prices require clinic confirmation. Reply BOOK or STAFF.`;
 }
 
 export function answerPublicClinicQuestion(
@@ -1163,7 +1190,7 @@ function reception(
     return "Reply with a displayed session number (e.g. 1) to get your queue token, or reply STAFF.";
   }
   if (/fee|cost|price|entha|ఫీజు|ధర|शुल्क|कीमत/i.test(lower)) {
-    return `Consultation fee is Rs ${clinic.fee}. Treatment prices require clinic confirmation. Reply BOOK or STAFF.`;
+    return feeReply(clinic);
   }
   if (/address|location|where|ekkada|చిరునామా|ఎక్కడ|पता|कहाँ/i.test(lower)) {
     return `${clinic.name}: ${clinic.address}. Phone: ${clinic.phone}.`;

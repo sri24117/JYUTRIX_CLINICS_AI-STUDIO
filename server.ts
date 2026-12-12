@@ -416,6 +416,14 @@ app.get("/", (_req, res) => {
   res.sendFile(path.join(FRONTEND_DIR, "marketing.html"));
 });
 
+app.get("/privacy", (_req, res) => {
+  res.sendFile(path.join(FRONTEND_DIR, "privacy.html"));
+});
+
+app.get("/terms", (_req, res) => {
+  res.sendFile(path.join(FRONTEND_DIR, "terms.html"));
+});
+
 app.get(["/app", "/app/"], (_req, res) => {
   res.sendFile(path.join(FRONTEND_DIR, "index.html"));
 });

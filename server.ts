@@ -11,7 +11,6 @@ import {
   HttpError,
   KAPSO_API_KEY,
   KAPSO_WEBHOOK_SECRET,
-  OPENAI_API_KEY,
   Service,
   TokenSessionConfig,
   VERTICAL_PRESETS,
@@ -91,8 +90,20 @@ import { runWorkerTick, startWorker } from "./src/worker.js";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FRONTEND_DIR = path.resolve(__dirname, "frontend");
 
+// Number of reverse proxies in front of the app (Caddy or Traefik = 1). Express then takes the
+// client address the nearest trusted proxy recorded, so a spoofed X-Forwarded-For entry is ignored.
+function trustProxyHops(): number {
+  const raw = (process.env.TRUST_PROXY_HOPS ?? "").trim();
+  if (!raw) return 1;
+  const hops = Number(raw);
+  if (!Number.isInteger(hops) || hops < 0) {
+    throw new Error("TRUST_PROXY_HOPS must be a whole number of proxies (0 or more)");
+  }
+  return hops;
+}
+
 const app = express();
-app.set("trust proxy", true);
+app.set("trust proxy", trustProxyHops());
 app.use(cookieParser());
 app.use(
   express.json({
@@ -418,20 +429,17 @@ app.get("/widget.js", (_req, res) => {
 
 app.use("/static", express.static(FRONTEND_DIR));
 
-// Health check
-app.get(
-  "/health",
-  wrap(async (_req, res) => {
+// Public health check: says only whether the app and its database are up. Setup details
+// (database type, mode, providers) stay behind sign-in at /api/status.
+app.get("/health", async (_req, res) => {
+  try {
     await checkDatabaseHealth();
-    res.json({
-      status: "ok",
-      database: getDatabaseDialect(),
-      mode: APP_MODE,
-      clerk_enabled: isClerkEnabled(),
-      kapso_configured: Boolean(KAPSO_API_KEY && KAPSO_WEBHOOK_SECRET),
-    });
-  }),
-);
+    res.json({ status: "ok" });
+  } catch (err) {
+    console.error("[Jyutrix] Health check failed:", err);
+    res.status(503).json({ status: "error" });
+  }
+});
 
 // Public auth configuration (used by frontend to mount Clerk when configured)
 app.get("/api/auth/config", (_req, res) => {
@@ -2914,7 +2922,7 @@ app.get(
       kapso_configured: Boolean(KAPSO_API_KEY && KAPSO_WEBHOOK_SECRET),
       kapso_live_verified: false,
       clerk_enabled: isClerkEnabled(),
-      ai_mode: OPENAI_API_KEY ? "approved FAQ semantic matching" : "approved rules and exact FAQs",
+      ai_mode: "Approved rules and FAQs only",
       voice_tools_configured: Boolean(VOICE_TOOL_KEY),
       voice_telephony_connected: false,
     });

@@ -510,6 +510,7 @@ app.patch(
       throw new HttpError(422, "Invalid lead stage");
     }
     lead.status = status as typeof lead.status;
+    lead.updated = nowSec();
     db.audit(req.principal!.username, "sales_lead.status_changed", lead.id);
     await persistState();
     res.json({ ok: true });

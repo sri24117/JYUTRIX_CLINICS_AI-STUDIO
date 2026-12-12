@@ -11,6 +11,7 @@ import {
   HttpError,
   KAPSO_API_KEY,
   KAPSO_WEBHOOK_SECRET,
+  PUBLIC_URL,
   Service,
   TokenSessionConfig,
   VERTICAL_PRESETS,
@@ -414,6 +415,29 @@ function wrap(fn: (req: Request, res: Response) => unknown | Promise<unknown>, m
 // Static frontend & pages
 app.get("/", (_req, res) => {
   res.sendFile(path.join(FRONTEND_DIR, "marketing.html"));
+});
+
+// Search engines: allow the public pages, keep the clinic app and API out of results.
+app.get("/robots.txt", (_req, res) => {
+  res.type("text/plain").send(`User-agent: *\nAllow: /\nDisallow: /app\nDisallow: /api\n\nSitemap: ${PUBLIC_URL}/sitemap.xml\n`);
+});
+
+app.get("/sitemap.xml", (_req, res) => {
+  const urls = ["/", "/privacy", "/terms"]
+    .map((p) => `  <url><loc>${PUBLIC_URL}${p}</loc></url>`)
+    .join("\n");
+  res
+    .type("application/xml")
+    .send(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls}\n</urlset>\n`);
+});
+
+app.get("/favicon.svg", (_req, res) => {
+  res.setHeader("Cache-Control", "public, max-age=86400");
+  res.type("image/svg+xml").sendFile(path.join(FRONTEND_DIR, "favicon.svg"));
+});
+
+app.get("/favicon.ico", (_req, res) => {
+  res.redirect(301, "/favicon.svg");
 });
 
 app.get("/privacy", (_req, res) => {

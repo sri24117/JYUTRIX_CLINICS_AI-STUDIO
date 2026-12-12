@@ -461,7 +461,6 @@ export const APP_MODE = (process.env.APP_MODE || "demo").toLowerCase();
 export const PUBLIC_URL = (process.env.PUBLIC_URL || "http://localhost:3000").replace(/\/$/, "");
 export const KAPSO_API_KEY = process.env.KAPSO_API_KEY || "";
 export const KAPSO_WEBHOOK_SECRET = process.env.KAPSO_WEBHOOK_SECRET || "";
-export const OPENAI_API_KEY = process.env.OPENAI_API_KEY || "";
 export const VOICE_TOOL_KEY = process.env.VOICE_TOOL_KEY || "";
 
 export const PLAN_LIMITS: Record<string, PlanLimits> = {

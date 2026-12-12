@@ -1982,12 +1982,11 @@ $("#refresh").addEventListener("click", () =>
 );
 (async () => {
   try {
-    const [h, cfg] = await Promise.all([
-      fetch("/health").then((r) => r.json()),
-      fetch("/api/auth/config").then((r) => r.json()).catch(() => ({ clerk_enabled: false })),
-    ]);
+    const cfg = await fetch("/api/auth/config")
+      .then((r) => r.json())
+      .catch(() => ({ clerk_enabled: false }));
     authConfig = cfg;
-    if (h.mode === "demo" && !cfg.clerk_enabled) {
+    if (cfg.mode === "demo" && !cfg.clerk_enabled) {
       $("#demo-login").hidden = false;
       $("#login-form [name=username]").value = "admin";
     }

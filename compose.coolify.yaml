@@ -6,7 +6,7 @@
 #   POSTGRES_PASSWORD  random, URL-safe (hex)          required
 #   ADMIN_PASSWORD     random, 16+ characters           required
 #   PUBLIC_URL         defaults to https://jyutrix.cloud
-#   ADMIN_EMAIL, CLERK_*, KAPSO_*, OPENAI_*, VOICE_TOOL_KEY   optional, add later
+#   ADMIN_EMAIL, CLERK_*, KAPSO_*, VOICE_TOOL_KEY   optional, add later
 
 x-app-env: &app-env
   APP_MODE: ${APP_MODE:-production}
@@ -20,8 +20,6 @@ x-app-env: &app-env
   KAPSO_API_KEY: ${KAPSO_API_KEY:-}
   KAPSO_WEBHOOK_SECRET: ${KAPSO_WEBHOOK_SECRET:-}
   KAPSO_API_VERSION: ${KAPSO_API_VERSION:-v24.0}
-  OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-  OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4.1-mini}
   REMINDER_TEMPLATE: ${REMINDER_TEMPLATE:-jyutrix_appointment_reminder}
   REMINDER_BUTTON_TEMPLATE: ${REMINDER_BUTTON_TEMPLATE:-jyutrix_appointment_reminder_buttons}
   TEMPLATE_LANGUAGE: ${TEMPLATE_LANGUAGE:-en_US}

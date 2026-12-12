@@ -1117,7 +1117,7 @@ function reception(
         }
         appt.consent = true;
         const oldStarts = appt.starts;
-        reschedule(clinic, appt, starts);
+        reschedule(clinic, appt, starts, null, null, thread.id);
         releaseThreadHolds(thread.id);
         appt.reminder_response = "rescheduled";
         appt.reminder_response_at = nowSec();

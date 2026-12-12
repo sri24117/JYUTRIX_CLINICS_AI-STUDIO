@@ -2,9 +2,9 @@
 
 ## Prerequisites
 
-A Linux host with Docker Compose, a DNS A record for your chosen domain, available ports 80/443, a connected Kapso project/number and clinic-approved appointment information. Docker Compose includes PostgreSQL, application, worker and Caddy HTTPS proxy.
+A Linux host with Docker Compose, a DNS A record for your chosen domain, available ports 80/443, a connected Kapso project/number and clinic-approved appointment information. Docker Compose includes PostgreSQL, the application (which runs its message worker in the same process) and the Caddy HTTPS proxy.
 
-If Coolify already owns ports 80/443, use its proxy for the `app` service and omit the `proxy` service; do not launch a second proxy on those ports. Keep the worker and PostgreSQL services. Give Coolify your Docker Compose source and assign the domain to app port 8000; leave PostgreSQL private. Set all required variables in that deployment.
+If Coolify already owns ports 80/443, use `compose.coolify.yaml`: Coolify's proxy fronts the `app` service and there is no `proxy` service. Do not launch a second proxy on those ports. Assign the domain to app port 3000 and leave PostgreSQL private. With exactly one proxy in front, keep `TRUST_PROXY_HOPS=1`; add one for each extra proxy (for example Cloudflare). Set all required variables in that deployment.
 
 ## Hostinger KVM and jyutrix.cloud
 
@@ -29,21 +29,21 @@ Keep the KVM patched. Configure off-server encrypted backups and test restoratio
    - A random `POSTGRES_PASSWORD` (prefer URL-safe hex characters).
    - `KAPSO_API_KEY` and `KAPSO_WEBHOOK_SECRET` (32+ characters).
    - Approved `REMINDER_TEMPLATE` and its exact `TEMPLATE_LANGUAGE`.
-3. Keep `.env` private (`chmod 600 .env`). Never commit it. Generate random values with `python3 -c "import secrets; print(secrets.token_hex(32))"`.
+3. Keep `.env` private (`chmod 600 .env`). Never commit it. Generate random values with `openssl rand -hex 32`.
 4. Run:
 
 ```bash
 docker compose up -d --build
 docker compose ps
-docker compose logs --tail=100 app worker
+docker compose logs --tail=100 app
 curl -fsS https://YOUR_DOMAIN/health
 ```
 
-Expected health: status `ok`, database `postgresql`, mode `production`. Verify the worker online indicator after signing in. The first administrator is `admin`; the password comes from your environment only at first initialization. Later changes to the environment do not overwrite the stored password. Use the password form or `docker compose exec app python -m scripts.reset_admin` for a trusted recovery.
+Expected health: `{"status":"ok"}`. Then sign in and check the status panel: it should show PostgreSQL connected and the worker online. If it shows in-memory storage, `DATABASE_URL` is missing; stop and fix it, because the app does not refuse to start without a database and would lose everything on restart. The first administrator is `admin`; the password comes from your environment only at first initialization. Later changes to the environment do not overwrite the stored password. Change it with the password form after signing in. There is no password-reset script yet.
 
-Database initialization requires permission to create tables and the `btree_gist` extension/exclusion constraint. The supplied PostgreSQL container provisions a database owner able to do that. Managed providers may require their administrator to install `btree_gist` first. Do not silently remove booking constraints to work around a permissions problem.
+Database initialization needs permission to create tables and the `uq_live_active_slot` unique index. The supplied PostgreSQL container provisions a database owner able to do that.
 
-On upgrade, startup also creates the `enquiries` table and adds the `baseline`, `followup_hours` and `onboarding` columns to `clinics`, then gives existing live WhatsApp conversations an enquiry record (booked where an appointment exists, with no follow-up date so nothing appears overdue). These steps are idempotent. Take a backup first and try the upgrade on staging.
+Startup creates any missing tables and indexes; this is idempotent. Take a backup before every upgrade and try it on staging first.
 
 ## Clinic activation
 
@@ -71,12 +71,12 @@ Do not restore into live `jyutrix` during a test. Check row counts, sessions and
 
 ## Retention and monitoring
 
-Run daily: `docker compose exec -T app python -m scripts.retention`. The default is 90 days for old message/job content, inactive contact anonymization, patient enquiry records with no recent activity and unconverted public sales enquiries. Confirm the period with each clinic and update `RETENTION_DAYS` to the approved policy. Provider-held content, audit logs, financial records and backups have separate retention requirements; the task does not promise to delete them everywhere.
+There is no automatic retention task yet: nothing deletes old messages, jobs or enquiries on a schedule, and `RETENTION_DAYS` is not used. Agree a retention practice with each clinic, and use patient deletion in the workspace when a patient asks to be erased. Provider-held content, audit logs, financial records and backups need separate retention arrangements.
 
-Monitor HTTPS `/health`, worker health, failed/uncertain jobs, reminder failures, database backups and disk space. Failed incoming events are retained in the job queue. Inspect logs and fix the cause before retrying. Inbound events are kept in order per clinic while retries are pending.
+Monitor HTTPS `/health`, worker health (status panel), failed/uncertain jobs, reminder failures, database backups and disk space. Failed incoming events are retained in the job queue. Inspect logs and fix the cause before retrying. Inbound events are kept in order per clinic while retries are pending.
 
-Updates: back up, review changes, run tests in staging, then `docker compose up -d --build app worker`. Initial schema creation is idempotent; future schema changes require an explicit reviewed migration. This release does not implement automatic schema evolution.
+Updates: back up, review changes, run tests in staging, then `docker compose up -d --build app`. Initial schema creation is idempotent; future schema changes require an explicit reviewed migration. This release does not implement automatic schema evolution.
 
 ## Operational boundaries
 
-The clinic lock serializes mutations and bounded provider requests for a clinic. This intentionally favors correctness for small clinic workloads over maximum throughput. Do not run a bulk broadcast through this outbox. Outbound sends whose result is unknown are quarantined, including dispatches interrupted by a worker crash. Exactly-once external delivery cannot be guaranteed across a database/provider boundary; staff must reconcile uncertain outcomes in Kapso.
+Run one app process only: all data lives in that process and is mirrored to PostgreSQL (see `docs/ARCHITECTURE.md`). This favors simplicity and correctness for small clinic workloads over throughput. Do not run a bulk broadcast through this outbox. Outbound sends whose result is unknown are quarantined, including dispatches interrupted by a worker crash. Exactly-once external delivery cannot be guaranteed across a database/provider boundary; staff must reconcile uncertain outcomes in Kapso.

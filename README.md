@@ -1,91 +1,97 @@
-# Jyutrix — Clinic Reception MVP
+# Jyutrix — Clinic Reception
 
-A clinic reception workspace built from the uploaded Jyutrix prototype: confirmed appointments, clinic-approved information, a staff inbox, Kapso WhatsApp messaging, consent-aware reminders and honest operational reporting.
+Jyutrix is a WhatsApp reception workspace for clinics. Patients ask about fees, hours and services and get the clinic's approved answers. They book by picking a slot and confirming it explicitly. Staff can take over any conversation, and phone and walk-in bookings go into the same schedule. The public marketing site is at `/`; the clinic workspace is at `/app`.
 
-**Release status:** deployable MVP candidate. The automated suite passes locally and in GitHub Actions, including against a PostgreSQL 16 service. Production activation still requires your Kapso credentials, a clinic-owned number, an approved reminder template, a PostgreSQL staging deployment test (Docker Compose, HTTPS, backup restore) and the live acceptance checklist. No real clinic traffic or paid-pilot results have been verified by this build.
+The app is one Node.js process (Express and TypeScript, run with `tsx`) with a plain HTML/CSS/JS frontend. It keeps its working data in memory and mirrors every change to PostgreSQL. See `docs/ARCHITECTURE.md`.
 
-## Run locally on Windows
+## Run locally
 
-From this folder in PowerShell:
+Needs Node.js 24.
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+npm ci
 Copy-Item .env.example .env
-.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+npm run dev
 ```
 
-Open **http://localhost:8000** for the public landing page, and **http://localhost:8000/app** for the clinic workspace. Local demo credentials: **admin / demo-reception-2026**. These credentials are local-demo only; production explicitly rejects this password. A fictional dental clinic is created only in demo mode.
+In `.env`, set `APP_MODE=demo` for local use. Leave `DATABASE_URL` empty to keep data in memory (it is lost when the server stops), or point it at a local PostgreSQL to keep it.
 
-The landing page includes a demo-request form. Requests are saved in the workspace under **Sales enquiries** (administrator only), where you can track follow-up stages or delete the contact record. Do not submit patient or health information through this form.
+Open http://localhost:3000 for the public site and http://localhost:3000/app for the clinic workspace. In demo mode, the login is **admin / demo-reception-2026**, unless `ADMIN_PASSWORD` is set. The demo creates a fictional dental clinic. Production mode refuses to start without `ADMIN_PASSWORD`.
 
-The **Try the demo** screen uses separate conversation records and never sends real WhatsApp messages. Send `BOOK`, then `1`, then `YES`. Try `RESCHEDULE`, `CANCEL` then `YES`, `STAFF`, and `STOP`. Use Conversations → Resume automation to release staff control.
+The **Try the demo** screen uses separate demo conversations and never sends real WhatsApp messages. Send `BOOK`, then `1`, then `YES`. Also try `RESCHEDULE`, `CANCEL` then `YES`, `STAFF` and `STOP`. To hand a conversation back to the bot, use Conversations → Resume automation.
 
-For WhatsApp testing, run the durable worker in a second terminal:
+## Tests
 
 ```powershell
-.\.venv\Scripts\python.exe -m backend.app.worker
+npm run lint
+npm test
 ```
 
-Mac/Linux equivalents:
+- `npm run lint` type-checks the server and syntax-checks the frontend scripts.
+- `npm test` runs `tests/*.test.ts`.
+- The database tests run only when `TEST_DATABASE_URL` points at a disposable PostgreSQL database. **They drop its tables. Never point it at a live database.**
+- `tests/ui-smoke.cjs` drives the clinic workspace in jsdom against a running demo server. CI shows how to run it.
 
-```bash
-python3 -m venv .venv
-.venv/bin/pip install -r requirements-dev.txt
-cp .env.example .env
-.venv/bin/uvicorn backend.main:app --host 127.0.0.1 --port 8000
-# second terminal
-.venv/bin/python -m backend.app.worker
-```
+`docs/TEST_REPORT.md` lists what each test file proves and what is not verified.
+
+## Environment variables
+
+| Variable | Purpose |
+|---|---|
+| `APP_MODE` | `demo` or `production`. Production requires `ADMIN_PASSWORD` and disables the demo chat. |
+| `PORT` | HTTP port (default 3000). |
+| `PUBLIC_URL`, `SITE_DOMAIN` | Public address of the site; used in links and by Caddy. |
+| `TRUST_PROXY_HOPS` | Number of reverse proxies in front of the app (default `1`: Caddy or Coolify/Traefik). Rate limits use the client address the nearest trusted proxy recorded. Set it to `2` if another proxy, such as Cloudflare, sits in front. |
+| `ADMIN_PASSWORD` | Password for the built-in `admin` account, set on first start only. |
+| `ADMIN_EMAIL` | With Clerk enabled, the Clerk user with this email becomes the platform admin. |
+| `POSTGRES_PASSWORD`, `DATABASE_URL` | PostgreSQL. Compose builds `DATABASE_URL` from `POSTGRES_PASSWORD`. **Always set it in production**: without it the app runs in memory and loses everything on restart. |
+| `CLERK_PUBLISHABLE_KEY`, `CLERK_SECRET_KEY` | Optional Clerk sign-in and clinic self-onboarding. |
+| `KAPSO_API_KEY`, `KAPSO_WEBHOOK_SECRET`, `KAPSO_API_VERSION` | Kapso WhatsApp sending and signed webhooks. |
+| `REMINDER_TEMPLATE`, `REMINDER_BUTTON_TEMPLATE`, `TEMPLATE_LANGUAGE` | Approved WhatsApp reminder templates. |
+| `VOICE_TOOL_KEY` | Bearer key for the server-to-server voice tool API (see `docs/VOICE.md`). |
 
 ## What is included
 
-- Responsive public marketing site with consent-based demo requests and an administrator-only enquiry follow-up board.
-- Responsive admin, owner and receptionist workspace.
-- Persistent cookie sessions, CSRF protection, password hashing, login throttling and revocation.
-- Clinic isolation on all patient, appointment, job and report APIs.
-- Timezone-aware, doctor-specific schedules with service-specific appointment durations/fees, breaks, closed days and leave dates.
-- Starter/Growth server-side doctor/service caps, multi-doctor/service selection in the booking flow and per-doctor overlap prevention.
-- Choose a slot and explicitly confirm before booking; confirm cancellation; atomic rescheduling.
-- Clinic-level transaction locks and PostgreSQL exclusion constraints against overlapping confirmed bookings.
-- Kapso **Meta-format** webhooks, HMAC verification, durable inbox, provider-message and delivery deduplication.
-- Outbox with bounded retry for known transient errors, delivery receipts and operator review for uncertain sends.
-- Staff takeover cancels pending automated replies; incoming messages remain visible.
-- Reminder template jobs with permission, opt-out, cancellation and reschedule checks, plus optional signed Confirm/Reschedule/Cancel quick replies using a separately approved template.
-- Growth cancellation waitlist with explicit WhatsApp consent, one-at-a-time offers, a 20-minute expiry, accept/pass, STOP cleanup and a staff dashboard. Automated offers require an eligible open WhatsApp service window.
-- Manual phone/walk-in bookings in the same schedule.
-- Patient enquiry tracking: one record per contact, created automatically from live WhatsApp conversations (never from demo ones) or added by staff for phone, walk-in and website enquiries. Status (new, contacted, interested, booked, lost), owner, notes, timeline and call-back dates. A record becomes *booked* only when an appointment is created. Follow-ups are reminders for staff; nothing is sent to patients. Included in patient deletion and the retention task.
-- Go-live setup checklist per clinic, in three phases. Set up (profile, staff accounts, doctor and services, FAQs, active plan, server provider keys, WhatsApp number, approved reminder template) must be complete before the guided "Turn on automation" button works. Test needs automation on (the bot does not answer while a clinic is paused): a real WhatsApp message has reached the inbox and, outside production, a demo booking was completed. Launch records five agreements that only the clinic can confirm (staff trained, privacy and consent approved, urgent routing, pilot terms, incident fallback), each with who ticked it and when. It also shows this clinic's webhook address and connection steps. It is a guide, not a certification, and the Clinic settings form can still switch automation on directly.
-- Follow-up queue for reception: Overdue, Due today and No-date lists of open enquiries. Each new enquiry is due after a per-clinic delay (default 4 hours), moved to the next time the clinic is open (reception hours, closed days, leave). Staff log what happened (spoke to them, interested, no answer, snooze, not going ahead) and the next reminder is scheduled accordingly. Booking, marking lost, or the patient replying STOP removes the task. Reminders are for staff only; no message is sent to the patient.
-- Demo-excluded reports, staff-recorded attendance and payments, message allowance and plan expiry.
-- Performance screen and CSV export for owners: today / 7 days / 30 days / this month / all time / custom range in the clinic's time zone; enquiry-to-booking conversion by source, bookings made, attendance and no-show rates, doctor and service breakdowns, failed or uncertain sends, a day-by-day table, and an owner-entered "before Jyutrix" baseline to compare against. These are operational counts and do not prove the software caused any booking.
-- Audit log API, patient deletion, retention task, credential recovery, Docker Compose and HTTPS proxy.
-- Optional OpenAI semantic matching that returns only approved FAQ answers.
-- Optional authenticated voice tools for information, availability and staff-reviewed requests.
+- Public marketing site with a consent-based demo-request form, plus an administrator-only board for following up those enquiries.
+- Clinic workspace for admins, owners and receptionists:
+  - persistent cookie sessions, CSRF tokens, hashed passwords, login rate limits;
+  - every clinic route is limited to the signed-in user's clinic.
+- Doctor-specific schedules with service-specific durations and fees, breaks, closed days and leave dates:
+  - Starter/Pilot: 1 doctor and 10 services;
+  - Growth: 5 doctors and 30 services.
+- Booking:
+  - the patient picks a slot and confirms it explicitly;
+  - cancellation needs a confirmation;
+  - rescheduling is a single step;
+  - 5-minute holds while a patient confirms.
+- The schedule refuses a second confirmed booking for the same doctor and time, whether it comes from WhatsApp, staff or the waitlist. A unique database index guards it too.
+- Kapso webhooks, Meta or Kapso event format, with HMAC verification and duplicate detection. Replies go through an outbox with bounded retries; sends with an unknown outcome are held for staff review.
+- Staff takeover pauses the bot and cancels its pending replies.
+- Reminders, sent only with consent and an approved template; optional Confirm, Reschedule and Cancel buttons.
+- Growth cancellation waitlist with explicit consent.
+- Patient enquiry tracking, a staff follow-up queue and a go-live checklist.
+- An owner performance report with CSV export.
+- Token queues, recall campaigns, review requests and an embeddable website chat widget.
+- An optional voice tool API.
+- Patient deletion (an owner or admin erases a contact's conversations, messages, jobs and enquiry, and anonymizes their appointments) and an audit log.
 
-## Deliberate scope
+The receptionist bot answers only from rules and clinic-approved FAQs. It does not generate answers with an AI model. Medical questions, media and anything it can't answer go to staff.
 
-Starter/Pilot supports one active doctor; Growth supports up to five doctors with separate schedules within one clinic location. Reception staff must enter phone/walk-in bookings in the shared schedule. Multiple branches and external calendars are not implemented. Billing is manually tracked, not payment collection. The deterministic flow recognizes selected Telugu/Hindi expressions but responses are English; full local-language conversational quality is not claimed. Media and unsupported questions go to staff. SMS, voice telephony, WhatsApp Calling media, prescriptions, diagnosis, EHR and bulk marketing are not implemented.
+## Deliberate scope and known limits
 
-Voice endpoint support is a server integration boundary, not a connected phone agent. It cannot authenticate callers or automatically cancel/confirm phone appointments. See `docs/VOICE.md`.
+- **One process.** All data lives in one Node.js process. Changes made after the last save are lost if that process crashes, and you can't run two app servers against one database.
+- **No automatic retention.** Nothing deletes old data on a schedule yet. Use patient deletion on request, and agree a retention practice with each clinic.
+- **Not included:**
+  - multiple branches and external calendars;
+  - payment collection (payments and attendance are staff-entered);
+  - SMS, voice telephony, prescriptions, diagnosis, EHR and bulk marketing.
+- **Languages.** Replies are in English. Some Telugu and Hindi expressions are recognized, but full conversations in those languages are not supported.
+- **Voice.** The voice tool API is a server integration point, not a connected phone agent (see `docs/VOICE.md`).
 
-## Production deployment
+## Deployment and launch
 
-Read **docs/DEPLOYMENT.md**, **docs/KAPSO.md**, **docs/GROWTH_PLAN.md** and **docs/LIVE_ACCEPTANCE.md** in that order. Use PostgreSQL; production refuses SQLite and weak/default credentials. New production databases start empty. Add your real clinic and staff accounts through the dashboard.
-
-The original prototype’s schema is not compatible with this version. This package does not auto-import its sample clinics, fake revenue or patient data. To import genuine historical records, take a backup and use a reviewed migration with clinic ownership and consent mapping; do not point this app at the old SQLite database.
-
-Run tests:
-
-```bash
-python -m pytest tests -q
-node --check frontend/app.js
-# With a disposable PostgreSQL database:
-TEST_DATABASE_URL=postgresql+psycopg://user:password@localhost:5432/test_db python -m pytest tests -q
-```
-
-The test suite DROPS its selected test database tables. Never set `TEST_DATABASE_URL` to a live database. CI provides a disposable PostgreSQL service and runs both database paths.
+Read `docs/DEPLOYMENT.md`, `docs/KAPSO.md`, `docs/GROWTH_PLAN.md` and `docs/LIVE_ACCEPTANCE.md`, in that order. Production needs PostgreSQL, your Kapso credentials, a clinic-owned number, an approved reminder template, and the live acceptance checklist completed with the clinic.
 
 ## Selling the pilot
 
-Use the scoped pilot offer and onboarding process in **docs/PILOT_OFFER.md**. A paid pilot is a commercial experiment, not evidence of product-market fit. Track attended appointments and staff workload, and review renewal willingness before expanding scope.
+See `docs/PILOT_OFFER.md`. A paid pilot is a commercial experiment, not proof that clinics want the product. Track attended appointments and staff workload, and review whether the clinic would renew before expanding scope.

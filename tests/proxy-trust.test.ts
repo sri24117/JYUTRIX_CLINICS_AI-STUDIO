@@ -26,6 +26,15 @@ test("login limit holds when X-Forwarded-For is spoofed", async () => {
     }
     assert.deepEqual(statuses.slice(0, 30), Array(30).fill(401));
     assert.equal(statuses[30], 429);
+    // A different real client behind the same proxy has its own limit. This fails if the app
+    // keyed every request on the proxy's own address (TRUST_PROXY_HOPS=0 behind Caddy).
+    const otherClient = await post(
+      server.base,
+      "/api/auth/login",
+      { username: "admin", password: "wrong-password" },
+      "198.51.100.200, 203.0.113.8",
+    );
+    assert.equal(otherClient, 401);
   } finally {
     await server.stop();
   }

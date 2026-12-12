@@ -41,7 +41,7 @@ npm test
 | `APP_MODE` | `demo` or `production`. Production requires `ADMIN_PASSWORD` and disables the demo chat. |
 | `PORT` | HTTP port (default 3000). |
 | `PUBLIC_URL`, `SITE_DOMAIN` | Public address of the site; used in links and by Caddy. |
-| `TRUST_PROXY_HOPS` | Number of reverse proxies in front of the app (default `1`: Caddy or Coolify/Traefik). Rate limits use the client address the nearest trusted proxy recorded. Set it to `2` if another proxy, such as Cloudflare, sits in front. |
+| `TRUST_PROXY_HOPS` | Number of reverse proxies in front of the app (default `1`: Caddy or Coolify/Traefik). Rate limits use the client address the nearest trusted proxy recorded. Set `0` when nothing sits in front of the app. Before putting Cloudflare (or any second proxy) in front, read the proxy note in `docs/DEPLOYMENT.md`: the inner proxy must be told to trust it, or every visitor shares one rate limit. |
 | `ADMIN_PASSWORD` | Password for the built-in `admin` account, set on first start only. |
 | `ADMIN_EMAIL` | With Clerk enabled, the Clerk user with this email becomes the platform admin. |
 | `POSTGRES_PASSWORD`, `DATABASE_URL` | PostgreSQL. Compose builds `DATABASE_URL` from `POSTGRES_PASSWORD`. **Always set it in production**: without it the app runs in memory and loses everything on restart. |

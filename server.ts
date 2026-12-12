@@ -91,8 +91,20 @@ import { runWorkerTick, startWorker } from "./src/worker.js";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FRONTEND_DIR = path.resolve(__dirname, "frontend");
 
+// Number of reverse proxies in front of the app (Caddy or Traefik = 1). Express then takes the
+// client address the nearest trusted proxy recorded, so a spoofed X-Forwarded-For entry is ignored.
+function trustProxyHops(): number {
+  const raw = (process.env.TRUST_PROXY_HOPS ?? "").trim();
+  if (!raw) return 1;
+  const hops = Number(raw);
+  if (!Number.isInteger(hops) || hops < 0) {
+    throw new Error("TRUST_PROXY_HOPS must be a whole number of proxies (0 or more)");
+  }
+  return hops;
+}
+
 const app = express();
-app.set("trust proxy", true);
+app.set("trust proxy", trustProxyHops());
 app.use(cookieParser());
 app.use(
   express.json({

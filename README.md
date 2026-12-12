@@ -38,17 +38,18 @@ npm test
 
 | Variable | Purpose |
 |---|---|
-| `APP_MODE` | `demo` or `production`. Production requires `ADMIN_PASSWORD` and disables the demo chat. |
+| `APP_MODE` | `demo` or `production`. Production requires `ADMIN_PASSWORD` and `DATABASE_URL`, and disables the demo chat. |
 | `PORT` | HTTP port (default 3000). |
 | `PUBLIC_URL`, `SITE_DOMAIN` | Public address of the site; used in links and by Caddy. |
 | `TRUST_PROXY_HOPS` | Number of reverse proxies in front of the app (default `1`: Caddy or Coolify/Traefik). Rate limits use the client address the nearest trusted proxy recorded. Set `0` when nothing sits in front of the app. Before putting Cloudflare (or any second proxy) in front, read the proxy note in `docs/DEPLOYMENT.md`: the inner proxy must be told to trust it, or every visitor shares one rate limit. |
 | `ADMIN_PASSWORD` | Password for the built-in `admin` account, set on first start only. |
 | `ADMIN_EMAIL` | With Clerk enabled, the Clerk user with this email becomes the platform admin. |
-| `POSTGRES_PASSWORD`, `DATABASE_URL` | PostgreSQL. Compose builds `DATABASE_URL` from `POSTGRES_PASSWORD`. **Always set it in production**: without it the app runs in memory and loses everything on restart. |
+| `POSTGRES_PASSWORD`, `DATABASE_URL` | PostgreSQL. Compose builds `DATABASE_URL` from `POSTGRES_PASSWORD`. Required in production: the app refuses to start without it. Left empty in demo mode, data is kept in memory and lost on restart. |
 | `CLERK_PUBLISHABLE_KEY`, `CLERK_SECRET_KEY` | Optional Clerk sign-in and clinic self-onboarding. |
 | `KAPSO_API_KEY`, `KAPSO_WEBHOOK_SECRET`, `KAPSO_API_VERSION` | Kapso WhatsApp sending and signed webhooks. |
 | `REMINDER_TEMPLATE`, `REMINDER_BUTTON_TEMPLATE`, `TEMPLATE_LANGUAGE` | Approved WhatsApp reminder templates. |
 | `VOICE_TOOL_KEY` | Bearer key for the server-to-server voice tool API (see `docs/VOICE.md`). |
+| `RETENTION_DAYS` | Days to keep message text, finished jobs, and enquiries and sales leads with no activity (default 90; `0` or an invalid value also means 90). See "Data and operations" in `docs/ARCHITECTURE.md`. |
 
 ## What is included
 
@@ -74,13 +75,14 @@ npm test
 - Token queues, recall campaigns, review requests and an embeddable website chat widget.
 - An optional voice tool API.
 - Patient deletion (an owner or admin erases a contact's conversations, messages, jobs and enquiry, and anonymizes their appointments) and an audit log.
+- Daily retention: message text, finished jobs, and enquiries and sales leads with no activity are deleted after `RETENTION_DAYS` (default 90).
 
 The receptionist bot answers only from rules and clinic-approved FAQs. It does not generate answers with an AI model. Medical questions, media and anything it can't answer go to staff.
 
 ## Deliberate scope and known limits
 
 - **One process.** All data lives in one Node.js process. Changes made after the last save are lost if that process crashes, and you can't run two app servers against one database.
-- **No automatic retention.** Nothing deletes old data on a schedule yet. Use patient deletion on request, and agree a retention practice with each clinic.
+- **Retention covers content, not everything.** The daily pass deletes old message text, finished jobs, and inactive enquiries and sales leads. It keeps appointments (attendance and payments), the audit log, and each conversation's patient name and number; use patient deletion to remove those for a patient. Backups and copies held by Kapso and Meta are outside it.
 - **Not included:**
   - multiple branches and external calendars;
   - payment collection (payments and attendance are staff-entered);

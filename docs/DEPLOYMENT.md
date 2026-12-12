@@ -15,7 +15,7 @@ This setup is for a single Ubuntu KVM server. It is a single-node deployment: it
 1. In Hostinger, point the apex `jyutrix.cloud` A record to the KVM's public IPv4 address. Point `www.jyutrix.cloud` to the same address (A record) or make it a CNAME to the apex. Remove stale conflicting records. Allow inbound TCP 22 (restricted to your admin IP if practical), 80 and 443 in both the Hostinger firewall and the server firewall. Do not open PostgreSQL port 5432.
 2. Install a supported Ubuntu LTS image, apply security updates, and install Docker Engine plus the Docker Compose plugin using Docker's official Ubuntu instructions. Keep SSH key authentication enabled and disable password SSH login after verifying key access.
 3. Put the project on the server, for example at `/opt/jyutrix`. Copy `.env.example` to `.env`, set permissions to `600`, and replace demo values before starting production. Set `SITE_DOMAIN=jyutrix.cloud` and `PUBLIC_URL=https://jyutrix.cloud`. Caddy serves the apex and redirects `www` to the apex.
-4. Generate unique admin and PostgreSQL passwords and provide the Kapso API key and webhook secret. Production mode refuses to start without `ADMIN_PASSWORD`, but it does **not** check for PostgreSQL: without `DATABASE_URL` it runs in memory and loses all data on restart, so check the status panel after the first start (see below). Do not enable clinic automation merely because the landing page is online.
+4. Generate unique admin and PostgreSQL passwords and provide the Kapso API key and webhook secret. Production mode refuses to start without `ADMIN_PASSWORD` or `DATABASE_URL`; the Compose files build `DATABASE_URL` from `POSTGRES_PASSWORD`. Do not enable clinic automation merely because the landing page is online.
 5. Run Compose from the project directory using the first-deployment commands below. Caddy obtains HTTPS certificates when DNS is correct and ports 80/443 are reachable. The public marketing page is `/`; the clinic workspace is `/app`. Public demo requests are visible under **Sales enquiries** after an administrator signs in.
 6. Test `https://jyutrix.cloud`, `https://jyutrix.cloud/app`, `/health`, a demo-request submission, admin lead tracking/deletion, and the clinic go-live checklist before sharing the domain publicly.
 
@@ -41,7 +41,7 @@ docker compose logs --tail=100 app
 curl -fsS https://YOUR_DOMAIN/health
 ```
 
-Expected health: `{"status":"ok"}`. Then sign in and check the status panel: it should show PostgreSQL connected and the worker online. If it shows in-memory storage, `DATABASE_URL` is missing; stop and fix it, because the app does not refuse to start without a database and would lose everything on restart. The first administrator is `admin`; the password comes from your environment only at first initialization. Later changes to the environment do not overwrite the stored password. Change it with the password form after signing in. There is no password-reset script yet.
+Expected health: `{"status":"ok"}`. Then sign in and check the status panel: it should show PostgreSQL connected and the worker online. If the app exits at startup with `DATABASE_URL is required when APP_MODE=production`, set `DATABASE_URL` (or `POSTGRES_PASSWORD` with the supplied Compose files) and start it again. The first administrator is `admin`; the password comes from your environment only at first initialization. Later changes to the environment do not overwrite the stored password. Change it with the password form after signing in. There is no password-reset script yet.
 
 Database initialization needs permission to create tables and the `uq_live_active_slot` unique index. The supplied PostgreSQL container provisions a database owner able to do that.
 
@@ -73,9 +73,9 @@ Do not restore into live `jyutrix` during a test. Check row counts, sessions and
 
 ## Retention and monitoring
 
-There is no automatic retention task yet: nothing deletes old messages, jobs or enquiries on a schedule, and `RETENTION_DAYS` is not used. Agree a retention practice with each clinic, and use patient deletion in the workspace when a patient asks to be erased. Provider-held content, audit logs, financial records and backups need separate retention arrangements.
+The app runs a retention pass at startup and then daily. It deletes live message text, finished jobs, and enquiries and sales leads with no activity older than `RETENTION_DAYS` (default 90; `0` or an invalid value also means 90). Confirm the period with each clinic and set `RETENTION_DAYS` to the agreed value. Each pass that deletes something leaves a `retention.applied` entry in the audit log. Appointments, the audit log and each conversation's patient name and number are kept; use patient deletion in the workspace when a patient asks to be erased. Provider-held content, financial records and backups need separate retention arrangements: a backup still holds data the app has since deleted.
 
-Monitor HTTPS `/health`, worker health (status panel), failed/uncertain jobs, reminder failures, database backups and disk space. Failed incoming events are retained in the job queue. Inspect logs and fix the cause before retrying. Inbound events are kept in order per clinic while retries are pending.
+Monitor HTTPS `/health`, worker health (status panel), failed/uncertain jobs, reminder failures, database backups and disk space. Failed incoming events stay in the job queue until the retention period passes. Inspect logs and fix the cause before retrying. Inbound events are kept in order per clinic while retries are pending.
 
 Updates: back up, review changes, run tests in staging, then `docker compose up -d --build app`. Initial schema creation is idempotent; future schema changes require an explicit reviewed migration. This release does not implement automatic schema evolution.
 

@@ -4,7 +4,7 @@ Jyutrix is one Node.js process: an Express server written in TypeScript (`server
 
 ## Storage and transactions
 
-All working data lives in memory in one store object (`db` in `src/store.ts`). The app loads it from PostgreSQL at startup and mirrors every change back (`src/persistence.ts`, see "Saving data" below). Without `DATABASE_URL` it runs in memory only, which is for demos and tests. **The app does not refuse to start without it, even in production mode: always set `DATABASE_URL` in production, or every restart loses all data.**
+All working data lives in memory in one store object (`db` in `src/store.ts`). The app loads it from PostgreSQL at startup and mirrors every change back (`src/persistence.ts`, see "Saving data" below). Without `DATABASE_URL` it runs in memory only, which is for demos and tests; with `APP_MODE=production` it refuses to start without `DATABASE_URL`, so a production restart can't silently lose all data.
 
 What this means:
 
@@ -63,7 +63,14 @@ The receptionist is deterministic: it answers from rules and clinic-approved FAQ
 
 **Patient deletion** (owner or admin) removes a contact's local conversations, messages, jobs and enquiry record, and anonymizes their appointments. Non-content audit records stay.
 
-**No automatic retention yet.** `RETENTION_DAYS` is not read by the TypeScript app, and nothing deletes old messages on a schedule. Agree a retention practice with each clinic and use patient deletion on request. Backups and data held by the provider need separate policies.
+**Retention** runs in the worker (`src/worker.ts`) on its first tick after startup and then once a day. For live data older than `RETENTION_DAYS` (default 90; unset, `0` or invalid means 90) it deletes:
+
+- messages (the text of conversations);
+- finished jobs (anything not pending, retrying or being sent), which carry message text in their payloads;
+- patient enquiry records whose last activity is older than the period;
+- public sales leads not created or moved to a new stage within the period.
+
+It keeps appointments (staff-entered attendance and payments), the audit log, demo conversations, and each conversation's patient name and number; patient deletion removes those for one patient. Like patient deletion it removes rows from memory, and the next save removes them from PostgreSQL. A pass that deletes anything adds a `retention.applied` audit entry with counts only. Older reports lose message and job counts for periods beyond the retention window. Backups and data held by Kapso and Meta need separate policies.
 
 **Reports** exclude demo records and show operational totals, not proof that the software caused a booking. Payments and attendance are entered by staff.
 

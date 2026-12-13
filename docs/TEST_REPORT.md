@@ -19,6 +19,7 @@ npm test       # every tests/*.test.ts file
 |---|---|
 | `tests/booking.test.ts` | The schedule refuses a second confirmed booking for the same doctor and time; two doctors can be booked at once; repeating a request key returns the same appointment; cancelling frees the slot; past times, closed days and leave dates are refused; demo bookings never block live slots. |
 | `tests/access.test.ts` | One clinic's owner can't list, read, change or delete another clinic's appointments, conversations, patients, audit log, reports or staff; a receptionist can't delete a patient; wrong passwords, signed-out requests and POSTs without a CSRF token are refused; changing a password signs out other sessions. |
+| `tests/reschedule.test.ts` | A patient can move a confirmed appointment over WhatsApp (and in the demo) to another offered time without creating a second appointment; another patient’s hold on that time still blocks the move. |
 | `tests/proxy-trust.test.ts` | Login and website-widget rate limits still apply when a client sends a fake `X-Forwarded-For`, with one or two proxies in front. |
 | `tests/status.test.ts` | The public `/health` reveals only `{"status":"ok"}`; the status panel describes the bot as rules and approved FAQs only. |
 | `tests/kapso-webhook.test.ts` | Kapso and Meta webhook payloads are parsed correctly; the signed webhook route works end to end against a mock Kapso API (booking reply, STOP confirmation, Meta format). |

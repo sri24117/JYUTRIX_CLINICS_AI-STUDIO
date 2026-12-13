@@ -638,14 +638,17 @@ export function reschedule(
   starts: number,
   doctorId: number | null = null,
   serviceId: number | null = null,
+  holdThreadId: number | null = null,
 ): void {
   const targetDoctor = doctorId ?? appt.doctor_id;
   const targetService = serviceId ?? appt.service_id;
+  // holdThreadId: the patient's own hold on the new slot must not block their own move.
   const ends = checkSlot(clinic, starts, {
     exclude: appt.id,
     demo: appt.source === "demo",
     doctorId: targetDoctor,
     serviceId: targetService,
+    holdThreadId,
   });
   cancelReminders(appt);
   if (targetService !== appt.service_id) {

@@ -192,8 +192,8 @@ async function launch() {
   $("#account").textContent = `${state.user.username} · ${state.user.role}`;
   $("#environment").textContent =
     state.user.mode === "production"
-      ? "CLINIC WORKSPACE"
-      : "DEMO WORKSPACE · NO REAL DEMO SENDS";
+      ? "Clinic workspace"
+      : "Demo workspace";
   $("#demo-nav").hidden = state.user.mode === "production";
   $("#leads-nav").hidden = state.user.role !== "admin";
   await load();
@@ -262,6 +262,8 @@ async function load(render = true) {
     missing.push("Automation is paused for this clinic.");
   $("#connection-banner").hidden = !missing.length;
   $("#connection-banner").textContent = missing.join(" ");
+  const focused = document.activeElement;
+  if (!render && $("#content").contains(focused) && focused.matches("input, select, textarea")) return;
   if (render || !["settings", "demo"].includes(state.view)) {
     if (state.view === "inbox" && !render) {
       renderThreadList();
@@ -282,11 +284,12 @@ async function load(render = true) {
   }
 }
 function renderView() {
-  document
-    .querySelectorAll("nav button")
-    .forEach((b) =>
-      b.classList.toggle("active", b.dataset.view === state.view),
-    );
+  document.querySelectorAll("#workspace-nav button[data-view]").forEach((button) => {
+    const active = button.dataset.view === state.view;
+    button.classList.toggle("active", active);
+    if (active) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  });
   $("#page-title").textContent = titles[state.view];
   if (state.view === "leads" && state.user.role === "admin") {
     renderLeads();
@@ -321,48 +324,92 @@ function renderView() {
   })[state.view]();
 }
 function renderOverview() {
-  const c = state.clinic,
-    r = state.report;
-  const today = state.appts.filter(
-    (a) =>
-      a.source !== "demo" &&
-      a.status === "confirmed" &&
-      new Date(a.starts * 1000).toLocaleDateString("en-CA", {
-        timeZone: c.timezone,
-      }) === new Date().toLocaleDateString("en-CA", { timeZone: c.timezone }),
+  const clinic = state.clinic;
+  const report = state.report;
+  const date = new Intl.DateTimeFormat("en-IN", {
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+    timeZone: clinic.timezone,
+  }).format(new Date());
+  const today = clinicTodayStr();
+  const appointments = state.appts.filter(
+    (appointment) =>
+      appointment.source !== "demo" &&
+      appointment.status === "confirmed" &&
+      new Date(appointment.starts * 1000).toLocaleDateString("en-CA", { timeZone: clinic.timezone }) === today,
   );
-  const attention = state.threads.filter((t) => t.attention).slice(0, 5);
-  $("#content").innerHTML =
-    `<section class="hero"><div><div class="eyebrow">RECEPTION, WITH ROOM TO BREATHE</div><h2>Welcome to ${esc(c.name)}.</h2><p>Keep appointments moving and give the conversations that need a person a clear next step.</p><div class="status-line">${pill(c.enabled ? "Automation enabled" : "Automation paused", c.enabled ? "good" : "warn")}${pill(c.number_id ? "Number configured" : "WhatsApp setup needed", c.number_id ? "" : "warn")}${pill(c.timezone)}</div></div><div class="hero-icon">◌</div></section><div class="metrics">${[
-      ["Today’s appointments", r.today, "Confirmed · live records"],
-      ["Needs attention", r.needs_attention, "Patient conversations"],
-      ["Attended visits", r.attended, "Staff marked completed"],
-      [
-        "Payments recorded",
-        money(r.recorded_payments),
-        "Entered by clinic staff",
-      ],
-    ]
-      .map(
-        ([l, v, s]) =>
-          `<div class="metric"><p>${l}</p><strong>${esc(v ?? 0)}</strong><small>${s}</small></div>`,
-      )
-      .join(
-        "",
-      )}</div><div class="two-col"><section class="panel"><div class="panel-heading"><div><h3>On the schedule</h3><p>Today · ${esc(c.doctor)}</p></div><button class="quiet" data-view="appointments">View all →</button></div>${
-      today.length
-        ? today
-            .slice(0, 5)
-            .map(
-              (a) =>
-                `<div class="list-row"><div><strong>${esc(a.name)}</strong><p>${esc(a.label)}</p></div>${pill(a.status, "good")}</div>`,
-            )
-            .join("")
-        : empty(
-            "A clear schedule",
-            "Live appointments appear here. Demo records stay separate.",
-          )
-    }</section><section class="panel"><div class="panel-heading"><div><h3>Needs a human touch</h3><p>Staff requests and delivery issues</p></div><button class="quiet" data-view="inbox">Open inbox →</button></div>${attention.length ? attention.map((t) => `<div class="list-row"><div><strong>${esc(t.name)}</strong><p>${esc(t.attention)}</p></div><button class="secondary" data-action="open-thread" data-id="${t.id}">Open</button></div>`).join("") : empty("Nothing waiting", "New staff requests will appear here.")}</section></div><section class="panel"><div class="panel-heading"><div><h3>Your clinic’s activity</h3><p>Live records only · totals across retained data</p></div></div><div class="metrics"><div><p>Patient enquiries</p><h2>${r.enquiries || 0}</h2></div><div><p>Bookings created</p><h2>${r.booked || 0}</h2></div><div><p>No-shows recorded</p><h2>${r.no_shows || 0}</h2></div><div><p>Messages this month</p><h2>${r.monthly_messages || 0} <small>/ ${r.monthly_limit || 0}</small></h2></div></div><p class="hint">${esc(r.definition || "")}</p></section>`;
+  const attention = state.threads.filter((thread) => thread.attention).slice(0, 5);
+  const metrics = [
+    { label: "Appointments today", value: report.today, detail: "Confirmed appointments" },
+    { label: "Needs attention", value: report.needs_attention, detail: "Patient conversations", priority: report.needs_attention > 0 },
+    { label: "Attended visits", value: report.attended, detail: "Completed by clinic staff" },
+    { label: "Payments recorded", value: money(report.recorded_payments), detail: "Recorded by clinic staff" },
+  ];
+  const activity = [
+    ["Patient enquiries", report.enquiries],
+    ["Bookings created", report.booked],
+    ["No-shows recorded", report.no_shows],
+    ["Messages this month", report.monthly_messages, report.monthly_limit],
+  ];
+
+  $("#content").innerHTML = `
+    <section class="hero" aria-label="Clinic overview">
+      <div>
+        <time datetime="${esc(today)}">${esc(date)}</time>
+        <h2>${esc(clinic.name)}</h2>
+        <div class="status-line">
+          ${pill(clinic.enabled ? "Automation enabled" : "Automation paused", clinic.enabled ? "good" : "warn")}
+          ${pill(clinic.number_id ? "Number configured" : "WhatsApp setup needed", clinic.number_id ? "" : "warn")}
+        </div>
+      </div>
+      <button type="button" class="primary" data-action="new-appointment"><span aria-hidden="true">+</span> New appointment</button>
+    </section>
+    <section class="metrics" aria-label="Key clinic metrics">
+      ${metrics.map(({ label, value, detail, priority }) => `
+        <div class="metric${priority ? " priority" : ""}">
+          <p>${label}</p><strong>${esc(value ?? 0)}</strong><small>${detail}</small>
+        </div>`).join("")}
+    </section>
+    <div class="two-col">
+      <section class="panel">
+        <div class="panel-heading">
+          <div><h3>Today’s schedule</h3><p>${esc(clinic.doctor)}</p></div>
+          <button type="button" class="quiet" data-view="appointments">View schedule <span aria-hidden="true">→</span></button>
+        </div>
+        ${appointments.length
+          ? appointments.slice(0, 5).map((appointment) => `
+              <div class="list-row">
+                <div><strong>${esc(appointment.name)}</strong><p>${esc(appointment.label)}</p></div>
+                ${pill("Confirmed", "good")}
+              </div>`).join("")
+          : empty("No appointments today", "Confirmed live appointments will appear here.")}
+      </section>
+      <section class="panel">
+        <div class="panel-heading">
+          <div><h3>Needs staff attention</h3><p>Patient requests and delivery issues</p></div>
+          <button type="button" class="quiet" data-view="inbox">Open inbox <span aria-hidden="true">→</span></button>
+        </div>
+        ${attention.length
+          ? attention.map((thread) => `
+              <div class="list-row">
+                <div><strong>${esc(thread.name)}</strong><p>${esc(thread.attention)}</p></div>
+                <button type="button" class="secondary" data-action="open-thread" data-id="${thread.id}">Open</button>
+              </div>`).join("")
+          : empty("You’re all caught up", "Conversations that need staff attention appear here.")}
+      </section>
+    </div>
+    <section class="panel activity-panel">
+      <div class="panel-heading">
+        <div><h3>Clinic activity</h3><p>Live records only</p></div>
+        <button type="button" class="quiet" data-view="reports">View performance <span aria-hidden="true">→</span></button>
+      </div>
+      <div class="metrics">
+        ${activity.map(([label, value, limit]) => `
+          <div><p>${label}</p><h2>${esc(value ?? 0)}${limit != null ? ` <small>/ ${esc(limit)}</small>` : ""}</h2></div>`).join("")}
+      </div>
+      ${report.definition ? `<p class="hint">${esc(report.definition)}</p>` : ""}
+    </section>`;
 }
 function clinicTodayStr() {
   try {
@@ -428,7 +475,7 @@ function renderInbox() {
   if (!state.threads.find((t) => t.id === state.selectedThread))
     state.selectedThread = state.threads[0]?.id || null;
   $("#content").innerHTML =
-    `<div class="inbox-layout"><div id="thread-list" class="thread-list"></div><section class="panel chat-panel" id="conversation"></section></div>`;
+    `<div class="inbox-layout"><div id="thread-list" class="thread-list" aria-label="Patient conversations"></div><section class="panel chat-panel" id="conversation" tabindex="-1" aria-label="Selected conversation"></section></div>`;
   renderThreadList();
   renderMessages().catch((e) => toast(e.message, true));
 }
@@ -1275,7 +1322,9 @@ document.addEventListener("click", async (event) => {
   try {
     if (button.dataset.view) {
       state.view = button.dataset.view;
+      $("#nav-toggle").setAttribute("aria-expanded", "false");
       renderView();
+      $("#page-title").focus();
       return;
     }
     if (button.id === "waitlist-refresh") {
@@ -1303,6 +1352,7 @@ document.addEventListener("click", async (event) => {
       } else {
         renderThreadList();
         await renderMessages();
+        $("#conversation")?.focus();
       }
     } else if (action === "new-doctor") {
       modal("Add doctor", doctorFormHtml());
@@ -1964,7 +2014,28 @@ document.addEventListener("click", (event) => {
   $("#register-form").hidden = !isReg;
   $("#tab-signin").className = isReg ? "quiet" : "secondary";
   $("#tab-register").className = isReg ? "secondary" : "quiet";
+  $("#tab-signin").setAttribute("aria-pressed", String(!isReg));
+  $("#tab-register").setAttribute("aria-pressed", String(isReg));
   $("#login-error").textContent = "";
+});
+const navToggle = $("#nav-toggle");
+navToggle.addEventListener("click", () => {
+  const open = navToggle.getAttribute("aria-expanded") === "true";
+  navToggle.setAttribute("aria-expanded", String(!open));
+});
+navToggle.closest("aside").addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || navToggle.getAttribute("aria-expanded") !== "true") return;
+  navToggle.setAttribute("aria-expanded", "false");
+  navToggle.focus();
+});
+document.querySelectorAll("[data-password-toggle]").forEach((button) => {
+  button.addEventListener("click", () => {
+    const input = document.getElementById(button.getAttribute("aria-controls"));
+    const show = input.type === "password";
+    input.type = show ? "text" : "password";
+    button.textContent = show ? "Hide" : "Show";
+    button.setAttribute("aria-label", show ? "Hide password" : "Show password");
+  });
 });
 $("#close-modal").addEventListener("click", () => $("#modal").close());
 $("#logout").addEventListener("click", async () => {
@@ -1979,9 +2050,17 @@ $("#logout").addEventListener("click", async () => {
     toast(e.message, true);
   }
 });
-$("#refresh").addEventListener("click", () =>
-  load().catch((e) => toast(e.message, true)),
-);
+$("#refresh").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    await load();
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    button.disabled = false;
+  }
+});
 (async () => {
   try {
     const cfg = await fetch("/api/auth/config")

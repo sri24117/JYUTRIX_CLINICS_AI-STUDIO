@@ -10,6 +10,16 @@ export function isClerkEnabled(): boolean {
   return Boolean(CLERK_PUBLISHABLE_KEY && CLERK_SECRET_KEY);
 }
 
+export function clerkFrontendOrigin(): string | null {
+  if (!isClerkEnabled()) return null;
+  const key = /^pk_(?:test|live)_([A-Za-z0-9+/=_-]+)$/.exec(CLERK_PUBLISHABLE_KEY);
+  const host = key && Buffer.from(key[1], "base64").toString("utf8").replace(/\$$/, "");
+  if (!host || !/^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/i.test(host)) {
+    throw new Error("CLERK_PUBLISHABLE_KEY must identify a valid Clerk Frontend API hostname");
+  }
+  return `https://${host}`;
+}
+
 const clerkClient = CLERK_SECRET_KEY ? createClerkClient({ secretKey: CLERK_SECRET_KEY }) : null;
 
 export interface ClerkIdentity {

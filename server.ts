@@ -76,6 +76,7 @@ import { exportPerformanceCsv, performanceReport, resolvePeriod } from "./src/re
 import { normalizeKapsoPayload, normalizeMetaPayload, verifyKapsoSignature, webhookPayloadKind } from "./src/kapso.js";
 import {
   CLERK_PUBLISHABLE_KEY,
+  clerkFrontendOrigin,
   isClerkEnabled,
   resolveOrProvisionClerkUser,
   verifyClerkBearerToken,
@@ -84,12 +85,33 @@ import {
   checkDatabaseHealth,
   getDatabaseDialect,
   initPersistence,
+  isPostgresConfigured,
   persistState,
 } from "./src/persistence.js";
 import { runWorkerTick, startWorker } from "./src/worker.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FRONTEND_DIR = path.resolve(__dirname, "frontend");
+const PAGE_CSP = [
+  "default-src 'self'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+  "object-src 'none'",
+  "img-src 'self' data:",
+  "style-src 'self'",
+  "script-src 'self'",
+  "connect-src 'self'",
+];
+const clerkOrigin = clerkFrontendOrigin();
+const clerkChallenge = "https://challenges.cloudflare.com https://*.protect.clerk.com";
+const workspaceCsp = clerkOrigin
+  ? PAGE_CSP.map((directive) => {
+      if (directive.startsWith("script-src")) return `${directive} ${clerkOrigin} ${clerkChallenge}`;
+      if (directive.startsWith("connect-src")) return `${directive} ${clerkOrigin} https://*.protect.clerk.com:*`;
+      return directive;
+    }).concat(`frame-src 'self' ${clerkChallenge}`, "worker-src 'self' blob:").join("; ")
+  : PAGE_CSP.join("; ");
 
 // Number of reverse proxies in front of the app (Caddy or Traefik = 1). Express then takes the
 // client address the nearest trusted proxy recorded, so a spoofed X-Forwarded-For entry is ignored.
@@ -105,6 +127,19 @@ function trustProxyHops(): number {
 
 const app = express();
 app.set("trust proxy", trustProxyHops());
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "same-origin");
+  res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  if (/^\/api(?:\/|$)/i.test(req.path) || req.path === "/health") {
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'");
+  } else {
+    const workspace = /^\/(?:app\/?|static\/index\.html)$/i.test(req.path);
+    res.setHeader("Content-Security-Policy", workspace ? workspaceCsp : PAGE_CSP.join("; "));
+  }
+  next();
+});
 app.use(cookieParser());
 app.use(
   express.json({
@@ -114,17 +149,6 @@ app.use(
     },
   }),
 );
-
-// Security headers (iframe-compatible for AI Studio preview)
-app.use((req, res, next) => {
-  res.setHeader("X-Content-Type-Options", "nosniff");
-  res.setHeader("Referrer-Policy", "same-origin");
-  res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
-  if (req.path.startsWith("/api")) {
-    res.setHeader("Cache-Control", "no-store");
-  }
-  next();
-});
 
 interface Principal {
   id: number;
@@ -453,11 +477,11 @@ app.get(["/app", "/app/"], (_req, res) => {
   res.sendFile(path.join(FRONTEND_DIR, "index.html"));
 });
 
-app.get("/widget.js", (_req, res) => {
-  res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+app.get(["/widget.js", "/widget.css"], (req, res) => {
   res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
   res.setHeader("Cache-Control", "public, max-age=300");
-  res.sendFile(path.join(FRONTEND_DIR, "widget.js"));
+  const asset = /^\/widget\.css\/?$/i.test(req.path) ? "widget.css" : "widget.js";
+  res.sendFile(path.join(FRONTEND_DIR, asset));
 });
 
 app.use("/static", express.static(FRONTEND_DIR));
@@ -480,6 +504,7 @@ app.get("/api/auth/config", (_req, res) => {
     mode: APP_MODE,
     clerk_enabled: isClerkEnabled(),
     clerk_publishable_key: isClerkEnabled() ? CLERK_PUBLISHABLE_KEY : null,
+    clerk_frontend_origin: clerkOrigin,
   });
 });
 
@@ -1943,10 +1968,6 @@ app.post(
     if (records.length > 100) {
       throw new HttpError(422, "Too many events in one delivery");
     }
-    if (db.deliveries.has(deliveryKey)) {
-      return res.json({ ok: true, duplicate: true });
-    }
-
     const now = nowSec();
     const rank: Record<string, number> = {
       queued: 0,
@@ -1964,8 +1985,17 @@ app.post(
       if (!r.provider_id) {
         throw new HttpError(422, "Message id required");
       }
+      if (r.type === "inbound" && !r.contact) {
+        throw new HttpError(422, "Sender identity required");
+      }
+    }
+    if (db.deliveries.has(deliveryKey)) {
+      // A previous request may have queued the delivery in memory and then failed to save it.
+      await persistState();
+      return res.json({ ok: true, duplicate: true });
+    }
+    for (const r of records) {
       if (r.type === "inbound") {
-        if (!r.contact) throw new HttpError(422, "Sender identity required");
         const jobKey = `inbound:${clinic.id}:${r.provider_id}`;
         const existsJob = db.jobs.some((j) => j.key === jobKey);
         const existsMsg = db.messages.some((m) => m.provider_id === r.provider_id);
@@ -2707,6 +2737,9 @@ app.post(
       throw new HttpError(404, "Widget is not available for this clinic");
     }
     const b = req.body || {};
+    if (b.consent !== true) {
+      throw new HttpError(422, "Consent is required for the clinic to contact you about this request");
+    }
     const name = String(b.name || "").trim().slice(0, 120);
     const contact = String(b.contact || "").replace(/\D/g, "").slice(0, 20);
     const serviceInterest = String(b.service_interest || "").trim().slice(0, 300);
@@ -2720,10 +2753,13 @@ app.post(
         contact,
         source: "website",
         service_interest: serviceInterest || "Website chat callback request",
-        note: `Captured via embeddable website widget${serviceInterest ? `: ${serviceInterest}` : ""}`,
       },
       "website_widget",
     );
+    if (!enquiry.events.some((event) => event.type === "consent" && event.actor === "website_widget")) {
+      addEvent(enquiry, "note", "Captured via embeddable website widget", "website_widget");
+      addEvent(enquiry, "consent", "Callback consent accepted", "website_widget");
+    }
     db.audit("website_widget", created ? "enquiry.widget_created" : "enquiry.widget_reopened", enquiry.id, clinic.id);
     await persistState();
     res.status(created ? 201 : 200).json({
@@ -2961,11 +2997,14 @@ app.put(
 app.get(
   "/api/status",
   requireAuth,
-  wrap((_req, res) => {
+  wrap(async (_req, res) => {
+    const databaseHealthy = await checkDatabaseHealth().then(() => true, () => false);
     res.json({
       mode: APP_MODE,
       database: getDatabaseDialect(),
+      database_healthy: databaseHealthy,
       worker_healthy: db.workerHeartbeat > nowSec() - 60,
+      worker_last_seen: db.workerHeartbeat || null,
       kapso_configured: Boolean(KAPSO_API_KEY && KAPSO_WEBHOOK_SECRET),
       kapso_live_verified: false,
       clerk_enabled: isClerkEnabled(),
@@ -3007,7 +3046,32 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
   res.status(500).json({ detail: "Internal server error" });
 });
 
+function validateProductionConfig() {
+  if (APP_MODE !== "production") return;
+  if (!isPostgresConfigured()) {
+    throw new Error("DATABASE_URL is required when APP_MODE=production");
+  }
+  const required = [
+    "ADMIN_PASSWORD", "PUBLIC_URL", "KAPSO_API_KEY", "KAPSO_WEBHOOK_SECRET",
+    "REMINDER_TEMPLATE", "TEMPLATE_LANGUAGE", "RETENTION_DAYS", "TRUST_PROXY_HOPS",
+  ];
+  const missing = required.filter((name) => !process.env[name]?.trim());
+  if (missing.length) {
+    throw new Error(`Missing production environment variables: ${missing.join(", ")}`);
+  }
+  if (!URL.canParse(PUBLIC_URL) || new URL(PUBLIC_URL).protocol !== "https:") {
+    throw new Error("PUBLIC_URL must use HTTPS in production");
+  }
+  if (!/^[1-9]\d*$/.test(process.env.RETENTION_DAYS!.trim())) {
+    throw new Error("RETENTION_DAYS must be a positive whole number in production");
+  }
+}
+
 async function main() {
+  if (APP_MODE !== "demo" && APP_MODE !== "production") {
+    throw new Error("APP_MODE must be demo or production");
+  }
+  validateProductionConfig();
   await initPersistence();
   db.bootstrap();
   await persistState();

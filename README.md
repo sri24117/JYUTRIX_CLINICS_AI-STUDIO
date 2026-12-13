@@ -16,7 +16,7 @@ npm run dev
 
 In `.env`, set `APP_MODE=demo` for local use. Leave `DATABASE_URL` empty to keep data in memory (it is lost when the server stops), or point it at a local PostgreSQL to keep it.
 
-Open http://localhost:3000 for the public site and http://localhost:3000/app for the clinic workspace. In demo mode, the login is **admin / demo-reception-2026**, unless `ADMIN_PASSWORD` is set. The demo creates a fictional dental clinic. Production mode refuses to start without `ADMIN_PASSWORD`.
+Open http://localhost:3000 for the public site and http://localhost:3000/app for the clinic workspace. In demo mode, the login is **admin / demo-reception-2026**, unless `ADMIN_PASSWORD` is set. The demo creates a fictional dental clinic. Production validates its database, public HTTPS URL, admin password, WhatsApp settings, retention period and proxy configuration at startup.
 
 The **Try the demo** screen uses separate demo conversations and never sends real WhatsApp messages. Send `BOOK`, then `1`, then `YES`. Also try `RESCHEDULE`, `CANCEL` then `YES`, `STAFF` and `STOP`. To hand a conversation back to the bot, use Conversations → Resume automation.
 
@@ -29,7 +29,7 @@ npm test
 
 - `npm run lint` type-checks the server and syntax-checks the frontend scripts.
 - `npm test` runs `tests/*.test.ts`.
-- The database tests run only when `TEST_DATABASE_URL` points at a disposable PostgreSQL database. **They drop its tables. Never point it at a live database.**
+- Set `TEST_DATABASE_URL` to a disposable loopback PostgreSQL database named `jyutrix_test`. The suite replaces its public schema. CI requires this suite and verifies a custom-format backup restored to a separate database.
 - `tests/ui-smoke.cjs` drives the clinic workspace in jsdom against a running demo server. CI shows how to run it.
 
 `docs/TEST_REPORT.md` lists what each test file proves and what is not verified.
@@ -38,7 +38,7 @@ npm test
 
 | Variable | Purpose |
 |---|---|
-| `APP_MODE` | `demo` or `production`. Production requires `ADMIN_PASSWORD` and `DATABASE_URL`, and disables the demo chat. |
+| `APP_MODE` | `demo` or `production`. Production validates the settings in the deployment guide and disables the demo chat. |
 | `PORT` | HTTP port (default 3000). |
 | `PUBLIC_URL`, `SITE_DOMAIN` | Public address of the site; used in links and by Caddy. |
 | `TRUST_PROXY_HOPS` | Number of reverse proxies in front of the app (default `1`: Caddy or Coolify/Traefik). Rate limits use the client address the nearest trusted proxy recorded. Set `0` when nothing sits in front of the app. Before putting Cloudflare (or any second proxy) in front, read the proxy note in `docs/DEPLOYMENT.md`: the inner proxy must be told to trust it, or every visitor shares one rate limit. |

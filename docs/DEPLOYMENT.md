@@ -15,7 +15,7 @@ This setup is for a single Ubuntu KVM server. It is a single-node deployment: it
 1. In Hostinger, point the apex `jyutrix.cloud` A record to the KVM's public IPv4 address. Point `www.jyutrix.cloud` to the same address (A record) or make it a CNAME to the apex. Remove stale conflicting records. Allow inbound TCP 22 (restricted to your admin IP if practical), 80 and 443 in both the Hostinger firewall and the server firewall. Do not open PostgreSQL port 5432.
 2. Install a supported Ubuntu LTS image, apply security updates, and install Docker Engine plus the Docker Compose plugin using Docker's official Ubuntu instructions. Keep SSH key authentication enabled and disable password SSH login after verifying key access.
 3. Put the project on the server, for example at `/opt/jyutrix`. Copy `.env.example` to `.env`, set permissions to `600`, and replace demo values before starting production. Set `SITE_DOMAIN=jyutrix.cloud` and `PUBLIC_URL=https://jyutrix.cloud`. Caddy serves the apex and redirects `www` to the apex.
-4. Generate unique admin and PostgreSQL passwords and provide the Kapso API key and webhook secret. Production mode refuses to start without `ADMIN_PASSWORD` or `DATABASE_URL`; the Compose files build `DATABASE_URL` from `POSTGRES_PASSWORD`. Do not enable clinic automation merely because the landing page is online.
+4. Generate unique admin and PostgreSQL passwords and provide the Kapso API key and webhook secret. The Compose files build `DATABASE_URL` from `POSTGRES_PASSWORD`. Keep clinic automation paused until the live acceptance checks are complete.
 5. Run Compose from the project directory using the first-deployment commands below. Caddy obtains HTTPS certificates when DNS is correct and ports 80/443 are reachable. The public marketing page is `/`; the clinic workspace is `/app`. Public demo requests are visible under **Sales enquiries** after an administrator signs in.
 6. Test `https://jyutrix.cloud`, `https://jyutrix.cloud/app`, `/health`, a demo-request submission, admin lead tracking/deletion, and the clinic go-live checklist before sharing the domain publicly.
 
@@ -31,6 +31,7 @@ Keep the KVM patched. Configure off-server encrypted backups and test restoratio
    - A random `POSTGRES_PASSWORD` (prefer URL-safe hex characters).
    - `KAPSO_API_KEY` and `KAPSO_WEBHOOK_SECRET` (32+ characters).
    - Approved `REMINDER_TEMPLATE` and its exact `TEMPLATE_LANGUAGE`.
+   - Clinic-approved `RETENTION_DAYS` and `TRUST_PROXY_HOPS=1` for the single public proxy.
 3. Keep `.env` private (`chmod 600 .env`). Never commit it. Generate random values with `openssl rand -hex 32`.
 4. Run:
 
@@ -47,6 +48,12 @@ Database initialization needs permission to create tables and the `uq_live_activ
 
 Startup creates any missing tables and indexes; this is idempotent. Take a backup before every upgrade and try it on staging first.
 
+Startup validates the app's production variables before initializing PostgreSQL. Compose supplies defaults for the reminder template, language, retention period and proxy count. With a direct Node deployment, set these explicitly and supply `DATABASE_URL`; `POSTGRES_PASSWORD` is required by Compose to provision PostgreSQL.
+
+When Clerk keys are set, the workspace opens the hosted Clerk sign-in page and returns to `/app`. Verify hosted sign-in, callback and sign-out on the staging domain. The workspace CSP allows the configured Clerk Frontend API and its challenge services.
+
+The widget loads `/widget.js`, `/widget.css` and its public API from the Jyutrix origin. A clinic site with its own CSP should allow that origin in `script-src`, `style-src` and `connect-src`. The widget links back to the Jyutrix privacy notice from any embedding site.
+
 ## Clinic activation
 
 Add the clinic with automation paused. Set hours, leave, fee, services, approved FAQs and contact details. Create an owner/receptionist account bound to this clinic. Connect the number and register its webhook as described in KAPSO.md. Enable automation only for supervised acceptance testing. Mark the reminder template approved only after Meta/Kapso approval. Complete LIVE_ACCEPTANCE.md before opening real patient traffic.
@@ -55,29 +62,63 @@ The same backend supports multiple clinics, each with one doctor/schedule. Map e
 
 ## Backups and recovery
 
-On the Linux host:
+Run a daily backup on the Linux host through the host scheduler. Give the job a named owner and alert on a failed exit or a missing off-host backup. Substitute `docker compose -f compose.coolify.yaml` for `docker compose` when using Coolify.
 
 ```bash
+set -eu
+umask 077
 mkdir -p backups
-docker compose exec -T db pg_dump -U jyutrix -Fc jyutrix > backups/jyutrix-$(date +%F-%H%M).dump
+dump="backups/jyutrix-$(date -u +%Y%m%dT%H%M%SZ).dump"
+docker compose exec -T db pg_dump -U jyutrix -Fc jyutrix > "$dump.partial"
+docker compose exec -T db pg_restore --list < "$dump.partial" > /dev/null
+mv "$dump.partial" "$dump"
 ```
 
-Encrypt backups, store a copy off the host, and apply clinic-approved retention. Run daily through your host scheduler. Test restoration into a separate staging database:
+Encrypt the completed dump before transferring it off-host. Track the age of the verified off-host copy and apply clinic-approved retention. Limit filesystem and encryption-key access to the backup and restore operators. Live deletion removes working records. Older encrypted copies can retain them until the backup expires.
+
+On an isolated staging Compose project, with fictional data and automation paused, record the source counts in a quiet window around the dump. Use a fresh restore database on that staging project:
 
 ```bash
-docker compose exec db createdb -U jyutrix jyutrix_restore_test
-docker compose exec -T db pg_restore -U jyutrix -d jyutrix_restore_test < backups/CHOSEN.dump
+docker compose exec -T db createdb -U jyutrix jyutrix_restore_test
+docker compose exec -T db pg_restore -U jyutrix --single-transaction --exit-on-error \
+  -d jyutrix_restore_test < backups/CHOSEN.dump
+docker compose exec -T db psql -XAt -U jyutrix -d jyutrix_restore_test \
+  -v ON_ERROR_STOP=1 < scripts/backup-verification.sql
 ```
 
-Do not restore into live `jyutrix` during a test. Check row counts, sessions and appointment ranges in staging, then delete the staging database when finished. Backups contain patient data and must be controlled separately from patient deletion in the app.
+Compare the results against the source baseline, accounting for the verification time when comparing session expiry. With one app process attached to the restored database in isolated staging, verify a valid fictional session works and an expired session is denied. Keep provider traffic disabled during a restore drill. Stop that app before dropping the disposable database with `docker compose exec -T db dropdb -U jyutrix jyutrix_restore_test`. Record the dump reference, timestamp and result in the clinic acceptance record.
+
+For the staging resilience drill, create a clinic and a confirmed appointment and save an authenticated session. Restart the app and verify all three, then repeat after force-stopping only the staging app. Stop the staging database and verify that `/health` responds with HTTP 503 and `{"status":"error"}`. Start the database, wait for PostgreSQL to become healthy, and verify that `/health` returns HTTP 200 and `{"status":"ok"}`. Repeat a signed synthetic webhook across the outage and verify it is acknowledged only after its save succeeds. Record the test window, statuses and evidence.
 
 ## Retention and monitoring
 
-The app runs a retention pass at startup and then daily. It deletes live message text, finished jobs, and enquiries and sales leads with no activity older than `RETENTION_DAYS` (default 90; `0` or an invalid value also means 90). Confirm the period with each clinic and set `RETENTION_DAYS` to the agreed value. Each pass that deletes something leaves a `retention.applied` entry in the audit log. Appointments, the audit log and each conversation's patient name and number are kept; use patient deletion in the workspace when a patient asks to be erased. Provider-held content, financial records and backups need separate retention arrangements: a backup still holds data the app has since deleted.
+The worker runs a retention pass after startup and then daily. It deletes live message text, finished jobs, and enquiries and sales leads with no activity older than `RETENTION_DAYS`. Compose defaults to 90 days and production requires a positive whole number. Each pass that deletes something leaves a `retention.applied` entry in the audit log. Use patient deletion in the workspace for erasure requests. Provider-held content and backups have their own retention schedules.
 
-Monitor HTTPS `/health`, worker health (status panel), failed/uncertain jobs, reminder failures, database backups and disk space. Failed incoming events stay in the job queue until the retention period passes. Inspect logs and fix the cause before retrying. Inbound events are kept in order per clinic while retries are pending.
+Record the alert destination and named owner in the [release checklist](RELEASE_CHECKLIST.yaml). Configure these alert checks for the production host and confirm the destination receives a test alert.
 
-Updates: back up, review changes, run tests in staging, then `docker compose up -d --build app`. Initial schema creation is idempotent; future schema changes require an explicit reviewed migration. This release does not implement automatic schema evolution.
+| Alert | Signal |
+| --- | --- |
+| HTTPS health | External `GET /health` fails or returns a non-200 response. |
+| PostgreSQL unavailable | Authenticated `GET /api/status` reports `database_healthy: false` or the app logs a database startup failure. |
+| Worker heartbeat stale | Authenticated status reports `worker_healthy: false` or `worker_last_seen` is at least 60 seconds old. |
+| Delivery stalled | Due pending jobs remain unchanged across checks. Use the Delivery tab to inspect retries and reminder failures. |
+| Delivery failed | A new failed inbound, outbound or reminder job appears in the Delivery tab. |
+| Delivery outcome unknown | A new uncertain job appears. Review the provider send log before recording a resolution. |
+| Backup failed or stale | The backup job exits unsuccessfully or the newest verified encrypted off-host copy is older than 26 hours. |
+| Disk space low | Free space on the database or backup filesystem falls below the operator's capacity threshold. |
+| Certificate expiring | Public TLS certificate has fewer than 14 days remaining. |
+| Container restarting | Container restart count increases since the previous check. |
+
+Use public HTTP and host monitoring for infrastructure. An authenticated operator can read worker status at `/api/status` and recent delivery jobs at `/api/jobs?clinic_id=CLINIC_ID`. Monitor job IDs, status and due time, and keep credentials in the operator's secret store. Failed incoming events remain in the queue until retention removes them, and retries preserve per-clinic order.
+
+## Incident and rollback
+
+1. Record the start time and symptoms. Pause the affected clinic's automation and direct reception to phone and walk-in scheduling.
+2. Check HTTPS health, PostgreSQL, app and proxy logs, and the authenticated worker heartbeat. Inspect failed and uncertain jobs. Reconcile unknown sends in Kapso before retrying or marking them sent.
+3. Before an upgrade, record the previous commit or image digest, take a verified custom-format backup, confirm one app process, and review schema changes on staging.
+4. Deploy the candidate app and verify health, login and a read-only clinic view. If the candidate fails and the schema is compatible, stop the app, redeploy the previous image or commit against the same database volume, and repeat the checks.
+5. If the database must be restored, stop the app, preserve a copy of the current state, and use the reviewed staging restore procedure with an explicitly selected recovery database. Reconcile bookings, webhooks and sends since the backup before switching traffic. Preserve the named volumes throughout rollback.
+6. Resume automation once the cause and recovery are understood. Record the incident timeline, resolution, owner and follow-up alongside the release checklist.
 
 ## Operational boundaries
 

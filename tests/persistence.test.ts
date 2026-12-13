@@ -2,11 +2,24 @@
  * Needs a throwaway PostgreSQL: set TEST_DATABASE_URL (the tests wipe the "public" schema). Skipped otherwise. */
 import { test, describe, before, after } from "node:test";
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
+import net from "node:net";
 import { Pool } from "pg";
+import { freePort, login, productionTestEnv, startServer } from "./helpers/server.js";
 
-const URL = process.env.TEST_DATABASE_URL;
+const databaseUrl = process.env.TEST_DATABASE_URL;
+assert.ok(databaseUrl || process.env.REQUIRE_TEST_DATABASE !== "1", "TEST_DATABASE_URL is mandatory in CI");
+const target = databaseUrl && new URL(databaseUrl);
+if (target) {
+  assert.ok(
+    ["postgresql:", "postgres:"].includes(target.protocol) &&
+      ["localhost", "127.0.0.1", "[::1]"].includes(target.hostname) &&
+      target.pathname === "/jyutrix_test" && !target.search && !target.hash,
+    "TEST_DATABASE_URL must point to the local disposable jyutrix_test database without URL options",
+  );
+}
 
-describe("incremental database saves", { skip: URL ? false : "set TEST_DATABASE_URL to run" }, () => {
+describe("incremental database saves", { skip: databaseUrl ? false : "set TEST_DATABASE_URL to run" }, () => {
   let q: Pool;
   let store: typeof import("../src/store.js");
   let persistence: typeof import("../src/persistence.js");
@@ -41,22 +54,26 @@ describe("incremental database saves", { skip: URL ? false : "set TEST_DATABASE_
     (await q.query(`SELECT count(*)::int AS n FROM ${table} WHERE xmin::text::bigint > $1`, [xid])).rows[0].n as number;
 
   before(async () => {
-    process.env.DATABASE_URL = URL;
+    process.env.DATABASE_URL = databaseUrl;
     process.env.APP_MODE = "demo";
-    q = new Pool({ connectionString: URL, max: 2 });
+    process.env.ADMIN_PASSWORD = productionTestEnv.ADMIN_PASSWORD;
+    q = new Pool({ connectionString: databaseUrl, max: 2 });
+    const identity = await q.query("SELECT current_database() AS name");
+    assert.equal(identity.rows[0].name, "jyutrix_test");
     await q.query("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
     store = await import("../src/store.js");
     persistence = await import("../src/persistence.js");
     db = store.db;
     await persistence.initPersistence();
+    db.bootstrap();
     db.threads.push({ id: 1, clinic_id: 1, contact: "919800000001", name: "Seed", channel: "whatsapp", mode: "bot", state: {}, generation: 0, attention: "", updated: now, last_inbound: now, consent: true, opted_out: false });
     for (let i = 1; i <= 20_000; i++) db.messages.push(message(i));
     await persistence.persistState();
   });
 
   after(async () => {
-    await persistence.closePersistence();
-    await q.end();
+    await persistence?.closePersistence();
+    await q?.end();
   });
 
   test("a save with nothing changed writes no rows", async () => {
@@ -136,6 +153,33 @@ describe("incremental database saves", { skip: URL ? false : "set TEST_DATABASE_
     assert.equal((await q.query("SELECT count(*)::int AS n FROM slot_holds")).rows[0].n, 0);
   });
 
+  test("only the most recent 5000 audit records are persisted", async () => {
+    for (let i = 0; i < 5002; i++) db.audit("test", "test.audit", i, null);
+    await persistence.persistState();
+    const saved = await rows("audits");
+    assert.deepEqual(saved, db.audits.slice(-5000));
+  });
+
+  test("an interrupted save rolls back all writes and can be retried", async () => {
+    const before = await rows("messages");
+    db.messages[0].text = "Updated before forced failure";
+    await q.query(`
+      CREATE FUNCTION reject_save() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'test interruption'; END;
+      $$;
+      CREATE TRIGGER reject_save BEFORE INSERT OR UPDATE ON jyutrix_meta
+      FOR EACH STATEMENT EXECUTE FUNCTION reject_save();
+    `);
+    try {
+      await assert.rejects(persistence.persistState(), /test interruption/);
+      assert.deepEqual(await rows("messages"), before);
+    } finally {
+      await q.query("DROP TRIGGER reject_save ON jyutrix_meta; DROP FUNCTION reject_save()");
+    }
+    await persistence.persistState();
+    assert.deepEqual((await rows("messages"))[0], db.messages[0]);
+  });
+
   test("many simultaneous saves are combined and the final state is correct", async () => {
     const before = persistence.persistenceStats().flushes;
     const saves: Promise<void>[] = [];
@@ -154,10 +198,107 @@ describe("incremental database saves", { skip: URL ? false : "set TEST_DATABASE_
     const savedMessages = (await q.query("SELECT count(*)::int AS n FROM messages")).rows[0].n;
     assert.equal(savedMessages, db.messages.length);
     const x = await currentXid();
-    // simulate what a restart does: reload from the database and save again with nothing changed
+    const clinics = asJson(db.clinics);
+    const appointments = asJson(db.appointments.slice().sort((a: any, b: any) => a.id - b.id));
+    const session = asJson(db.sessions.get("tok-new"));
+    await persistence.closePersistence();
+    db.clinics = [];
+    db.appointments = [];
+    db.sessions.clear();
     await persistence.initPersistence();
     assert.equal(db.messages.length, savedMessages);
+    assert.deepEqual(db.clinics, clinics);
+    assert.deepEqual(db.appointments, appointments);
+    assert.deepEqual(db.sessions.get("tok-new"), session);
     await persistence.persistState();
-    assert.equal(await rowsTouchedSince("messages", x), 0);
+    for (const table of ["messages", "clinics", "appointments", "login_sessions"]) {
+      assert.equal(await rowsTouchedSince(table, x), 0, table);
+    }
+  });
+
+  test("production health returns 503 during a database disconnect and recovers", async () => {
+    const upstream = new URL(databaseUrl!);
+    const upstreamHost = upstream.hostname.replace(/^\[|\]$/g, "");
+    const upstreamPort = Number(upstream.port || 5432);
+    const port = await freePort();
+    const sockets = new Set<net.Socket>();
+    let disconnected = false;
+    const proxy = net.createServer((incoming) => {
+      if (disconnected) {
+        incoming.destroy();
+        return;
+      }
+      const outgoing = net.connect(upstreamPort, upstreamHost);
+      sockets.add(incoming);
+      incoming.on("error", () => outgoing.destroy());
+      outgoing.on("error", () => incoming.destroy());
+      incoming.on("close", () => { sockets.delete(incoming); outgoing.destroy(); });
+      outgoing.on("close", () => incoming.destroy());
+      incoming.pipe(outgoing).pipe(incoming);
+    });
+    await new Promise<void>((resolve, reject) => {
+      proxy.once("error", reject);
+      proxy.listen(port, "127.0.0.1", resolve);
+    });
+    upstream.hostname = "127.0.0.1";
+    upstream.port = String(port);
+    const env = { ...productionTestEnv, DATABASE_URL: upstream.href };
+    let server: Awaited<ReturnType<typeof startServer>> | undefined;
+    try {
+      server = await startServer(env);
+      const admin = await login(server.base, "admin", productionTestEnv.ADMIN_PASSWORD);
+      const clinic = await admin.ok("POST", "/api/clinics", {
+        name: "Database test clinic",
+        doctor: "Test Doctor",
+        phone: "+919999000004",
+        address: "Fictional staging address",
+        number_id: "100001",
+      });
+      const webhookBody = JSON.stringify({
+        object: "whatsapp_business_account",
+        entry: [{ changes: [{ field: "messages", value: {
+          metadata: { phone_number_id: "100001" },
+          statuses: [{ id: "wamid.database-test", status: "delivered" }],
+        } }] }],
+      });
+      const signature = createHmac("sha256", productionTestEnv.KAPSO_WEBHOOK_SECRET).update(webhookBody).digest("hex");
+      const delivery = () => fetch(`${server!.base}/webhooks/kapso/${clinic.id}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Webhook-Signature": signature },
+        body: webhookBody,
+      });
+      const status = await admin.ok("GET", "/api/status");
+      assert.equal(status.database, "postgresql");
+      assert.equal(status.database_healthy, true);
+      disconnected = true;
+      for (const socket of sockets) socket.destroy();
+      const response = await fetch(`${server.base}/health`);
+      assert.equal(response.status, 503);
+      assert.deepEqual(await response.json(), { status: "error" });
+      assert.equal((await admin.ok("GET", "/api/status")).database_healthy, false);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const unacknowledged = await delivery();
+        assert.equal(unacknowledged.status, 500);
+        await unacknowledged.json();
+      }
+      disconnected = false;
+      const recovered = await fetch(`${server.base}/health`);
+      assert.equal(recovered.status, 200);
+      assert.deepEqual(await recovered.json(), { status: "ok" });
+      const retried = await delivery();
+      assert.equal(retried.status, 200);
+      assert.deepEqual(await retried.json(), { ok: true, duplicate: true });
+
+      await server.stop();
+      server = await startServer(env);
+      const session = await fetch(`${server.base}/api/auth/me`, { headers: { Cookie: admin.cookie } });
+      assert.equal(session.status, 200);
+      assert.equal((await session.json()).username, "admin");
+      assert.deepEqual(await (await delivery()).json(), { ok: true, duplicate: true });
+    } finally {
+      await server?.stop();
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => proxy.close(() => resolve()));
+    }
   });
 });

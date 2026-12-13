@@ -264,6 +264,9 @@ export async function initPersistence(): Promise<void> {
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 10_000,
   });
+  pool.on("error", (err) => {
+    console.error("[Jyutrix] Idle PostgreSQL connection failed:", err.message);
+  });
 
   const client = await pool.connect();
   try {
@@ -798,5 +801,15 @@ export async function closePersistence(): Promise<void> {
 
 export async function checkDatabaseHealth(): Promise<void> {
   if (!pool || !initialized) return;
-  await pool.query("SELECT 1");
+  const client = await pool.connect();
+  let failure: Error | undefined;
+  try {
+    const probe = { text: "SELECT 1", query_timeout: 3_000 };
+    await client.query(probe);
+  } catch (err) {
+    failure = err as Error;
+    throw err;
+  } finally {
+    client.release(failure);
+  }
 }

@@ -92,6 +92,36 @@ function submit(form) {
   );
   assert.equal(w.xss, undefined);
   assert.equal($("#clinic-select img"), null);
+  // Exercise the same widget script embedded by clinic sites, including its consent guard.
+  w.eval(fs.readFileSync(path.join(root, "frontend/widget.js"), "utf8"));
+  await w.JyutrixWidget.open(1);
+  const widget = $("#jyutrix-widget-host").shadowRoot;
+  [...widget.querySelectorAll(".jw-tab")].find((tab) => tab.textContent === "Request callback").click();
+  const callbackForm = widget.querySelector(".jw-lead-form");
+  const consent = callbackForm.elements.consent;
+  assert.equal(consent.type, "checkbox");
+  assert.equal(consent.required, true);
+  assert.equal(consent.checked, false);
+  assert.match(consent.labels[0].textContent, /contact me about this request/);
+  const privacy = callbackForm.querySelector("a");
+  assert.equal(privacy.href, new URL("/privacy", base).href);
+  assert.equal(privacy.target, "_blank");
+  assert.equal(privacy.rel, "noopener noreferrer");
+  assert.match(callbackForm.textContent, /emergencies.+medical information/);
+  callbackForm.elements.name.value = "Widget Tester";
+  callbackForm.elements.contact.value = "919999000003";
+  const sendCallback = () => callbackForm.dispatchEvent(new w.Event("submit", { bubbles: true, cancelable: true }));
+  assert.equal(callbackForm.checkValidity(), false);
+  const requestsBefore = apiCalls.length;
+  sendCallback();
+  assert.equal(apiCalls.length, requestsBefore);
+  assert.equal(callbackForm.querySelector("button").disabled, false);
+  consent.checked = true;
+  assert.equal(callbackForm.checkValidity(), true);
+  sendCallback();
+  await waitFor(() => callbackForm.querySelector(".jw-status").textContent.includes("Reception received"), "widget callback");
+  assert.equal(consent.checked, false);
+  w.JyutrixWidget.close();
   $("#settings-form [name=plan]").value = "Growth";
   submit("#settings-form");
   await waitFor(() => !$("#waitlist-nav").hidden, "Growth waitlist entitlement");
@@ -136,7 +166,7 @@ function submit(form) {
   await waitFor(() => !$("#login").hidden, "logout");
   assert.equal(errors.length, 0, errors.join("; "));
   console.log(
-    "DOM smoke checks passed: login, overview, confirmed booking, settings, XSS escaping, inbox takeover, staff reply, delivery view and logout.",
+    "DOM smoke checks passed: login, overview, confirmed booking, settings, widget consent, XSS escaping, inbox takeover, staff reply, delivery view and logout.",
   );
   console.log("HTTP requests:", apiCalls.length);
   dom.window.close();

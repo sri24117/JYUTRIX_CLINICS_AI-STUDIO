@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { startServer } from "./helpers/server.js";
+import { login, startServer, TEST_ADMIN_PASSWORD } from "./helpers/server.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PRICING_NOTE = "Prices exclude GST and WhatsApp's own message charges; we confirm scope with you before you pay.";
@@ -44,6 +44,87 @@ test("example chat uses placeholders", () => {
 
 test("problem section exists", () => {
   assert.ok(home.includes('id="problems"'));
+});
+
+test("public sales form asks for clinic contact details and excludes patient fields", () => {
+  const form = home.match(/<form id="lead-form"[\s\S]*?<\/form>/)?.[0];
+  assert.ok(form);
+  assert.deepEqual(
+    [...form.matchAll(/<(?:input|textarea)\b[^>]*\bname="([^"]+)"/g)].map((field) => field[1]),
+    ["name", "clinic_name", "city", "phone", "email", "note", "consent", "website"],
+  );
+  assert.match(home, /please do not submit patient or health information/);
+});
+
+test("first-party pages enforce CSP and JSON responses use a restricted policy", async () => {
+  for (const url of ["/", "/app", "/privacy", "/terms"]) {
+    const res = await fetch(`${server.base}${url}`);
+    const csp = res.headers.get("content-security-policy");
+    assert.ok(csp, url);
+    assert.match(csp, /frame-ancestors 'none'/);
+    assert.match(csp, /script-src 'self'(?:;|$)/);
+    assert.match(csp, /style-src 'self'(?:;|$)/);
+    assert.doesNotMatch(csp, /unsafe-inline|unsafe-eval/);
+    await res.text();
+  }
+  for (const url of ["/api/auth/config", "/api/status", "/health"]) {
+    const res = await fetch(`${server.base}${url}`);
+    assert.equal(res.headers.get("content-security-policy"), "default-src 'none'; frame-ancestors 'none'");
+    await res.text();
+  }
+});
+
+test("a widget lead requires boolean consent and records one consent event per enquiry", async () => {
+  const url = `${server.base}/api/public/widget/1/lead`;
+  const contact = "+91 98765 43210";
+  const admin = await login(server.base, "admin", TEST_ADMIN_PASSWORD);
+  const enquiries = () => admin.ok("GET", "/api/enquiries?clinic_id=1&q=919876543210");
+  const submit = (fields: Record<string, unknown>) => fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: "https://clinic.example.test" },
+    body: JSON.stringify({ name: "Callback Tester", contact, ...fields }),
+  });
+  for (const fields of [{}, { consent: false }, { consent: "true" }, { consent: 1 }]) {
+    const res = await submit(fields);
+    assert.equal(res.status, 422);
+    assert.equal(res.headers.get("access-control-allow-origin"), "*");
+    await res.json();
+  }
+  assert.deepEqual((await enquiries()).items, []);
+
+  const accepted = await submit({ consent: true, service_interest: "Consultation", consent_actor: "untrusted" });
+  assert.equal(accepted.status, 201);
+  const { enquiry_id } = await accepted.json();
+  const repeated = await submit({ consent: true });
+  assert.equal(repeated.status, 200);
+  assert.equal((await repeated.json()).enquiry_id, enquiry_id);
+  const { items } = await enquiries();
+  assert.equal(items.length, 1);
+  assert.equal(items[0].contact, "919876543210");
+  const events = items[0].events.filter((event: { type: string }) => event.type === "consent");
+  assert.deepEqual(events, [{ type: "consent", actor: "website_widget", text: "Callback consent accepted", t: events[0]?.t }]);
+  assert.ok(Number.isInteger(events[0].t) && events[0].t > 0);
+});
+
+test("Clerk origins are allowed only on the workspace and inline styles stay blocked", async () => {
+  const hostname = "clerk.clinic.example.test";
+  const clerk = await startServer({
+    CLERK_PUBLISHABLE_KEY: `pk_test_${Buffer.from(hostname + "$").toString("base64")}`,
+    CLERK_SECRET_KEY: "sk_test_local-test",
+  });
+  try {
+    const workspace = await fetch(`${clerk.base}/app`);
+    const csp = workspace.headers.get("content-security-policy") || "";
+    assert.ok(csp.includes(`script-src 'self' https://${hostname} `));
+    assert.ok(csp.includes(`connect-src 'self' https://${hostname} `));
+    assert.doesNotMatch(csp, /unsafe-inline|unsafe-eval/);
+    await workspace.text();
+    const marketing = await fetch(clerk.base);
+    assert.ok(!marketing.headers.get("content-security-policy")?.includes(hostname));
+    await marketing.text();
+  } finally {
+    await clerk.stop();
+  }
 });
 
 test("pricing note and pilot value lines are present", () => {

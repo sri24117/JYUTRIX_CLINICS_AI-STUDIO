@@ -1186,6 +1186,12 @@ button.slot-tile:hover {
   overflow: hidden;
   margin: 10px 0 6px;
 }
+.review-status { margin-bottom: 16px; }
+.voice-pack-price { font-size: 20px; }
+.voice-webhook-hint { margin-top: 12px; }
+.queue-card .panel-heading { margin-bottom: 0; }
+.token-now .eyebrow { margin: 0; }
+.call-detail { margin-bottom: 12px; }
 .voice-meter > i {
   display: block;
   height: 100%;

@@ -53,16 +53,6 @@ let refreshTimer, toastTimer;
 let clerkInstance = null;
 let authConfig = { clerk_enabled: false, clerk_publishable_key: null, mode: "demo" };
 
-function clerkFrontendApiFromKey(pk) {
-  try {
-    const raw = pk.replace(/^pk_(test|live)_/, "");
-    const padded = raw + "=".repeat((4 - (raw.length % 4)) % 4);
-    return atob(padded).replace(/\$$/, "");
-  } catch {
-    return "";
-  }
-}
-
 async function getClerkToken() {
   if (!clerkInstance || !clerkInstance.session) return null;
   try {
@@ -72,17 +62,15 @@ async function getClerkToken() {
   }
 }
 
-async function initClerk(publishableKey) {
-  if (!publishableKey) return null;
+async function initClerk(publishableKey, frontendOrigin) {
+  if (!publishableKey || !frontendOrigin) return null;
   if (clerkInstance) return clerkInstance;
-  const fapi = clerkFrontendApiFromKey(publishableKey);
-  if (!fapi) return null;
   await new Promise((resolve, reject) => {
     const script = document.createElement("script");
     script.async = true;
     script.crossOrigin = "anonymous";
     script.setAttribute("data-clerk-publishable-key", publishableKey);
-    script.src = `https://${fapi}/npm/@clerk/clerk-js@latest/dist/clerk.browser.js`;
+    script.src = `${frontendOrigin}/npm/@clerk/clerk-js@latest/dist/clerk.browser.js`;
     script.onload = resolve;
     script.onerror = () => reject(new Error("Could not load Clerk authentication script"));
     document.head.appendChild(script);
@@ -99,11 +87,17 @@ function mountClerkLogin() {
   if (!target) return;
   target.hidden = false;
   $("#local-auth-wrap").hidden = true;
-  target.innerHTML = "";
-  clerkInstance.mountSignIn(target, {
-    fallbackRedirectUrl: "/app",
-    signUpFallbackRedirectUrl: "/app",
-  });
+  target.onclick = async () => {
+    try {
+      const workspaceUrl = new URL("/app", location.origin).href;
+      await clerkInstance.redirectToSignIn({
+        signInFallbackRedirectUrl: workspaceUrl,
+        signUpFallbackRedirectUrl: workspaceUrl,
+      });
+    } catch {
+      toast("Could not open Clerk sign-in. Please try again.", true);
+    }
+  };
 }
 
 function toast(text, error = false) {
@@ -256,6 +250,8 @@ async function load(render = true) {
   $("#attention-count").textContent =
     state.threads.filter((t) => t.attention).length || "";
   const missing = [];
+  if (state.status.database === "postgresql" && state.status.database_healthy === false)
+    missing.push("PostgreSQL is unavailable. New changes may fail to save.");
   if (!state.status.worker_healthy)
     missing.push("Message worker is offline. Queued messages will wait.");
   if (!state.status.kapso_configured)
@@ -611,12 +607,16 @@ async function renderGrowthCatalog() {
 function renderSettings() {
   const c = state.clinic;
   const canManageStaff = state.user.role === "admin" || state.user.role === "owner";
+  const postgres = state.status.database === "postgresql";
+  const databaseHealthy = state.status.database_healthy;
+  const databaseLabel = postgres ? (databaseHealthy ? "PostgreSQL connected" : "PostgreSQL unavailable") : "In-memory demo storage";
+  const databaseTone = postgres ? (databaseHealthy ? "good" : "bad") : "warn";
   const showPasswordPanel = state.user.auth_provider !== "clerk";
   const voiceUrl = `${location.origin}/api/voice/tools`;
   const voiceWebhookUrl = `${location.origin}/api/voice/webhook`;
   const widgetSnippet = `<script src="${location.origin}/widget.js" data-clinic-id="${c.id}" async></script>`;
   $("#content").innerHTML =
-    `<section class="panel"><div class="panel-heading"><div><h3>Approved clinic information</h3><p>This information guides patient replies and appointment availability.</p></div>${state.user.role === "admin" ? '<button class="secondary" data-action="new-clinic">+ Add clinic</button>' : ""}</div>${state.user.role === "receptionist" ? '<p class="hint">Ask the clinic owner to update settings.</p>' : `<form id="settings-form">${clinicFields(c)}<div class="form-actions"><button class="primary">Save clinic settings</button><p class="hint">Schedule changes affect new bookings. Review existing appointments separately.</p></div></form>`}</section><section class="panel"><div class="panel-heading"><div><h3>Embeddable Website Chat &amp; Lead Widget</h3><p>Paste this 1-line script before <code>&lt;/body&gt;</code> on the clinic’s website. Answers approved FAQs, captures callback leads directly into your <strong>Enquiries</strong> tab, and hands off to WhatsApp booking.</p></div>${pill(c.widget_enabled !== false ? "Widget active" : "Widget paused", c.widget_enabled !== false ? "good" : "warn")}</div><code id="widget-embed-code" class="embed-code">${esc(widgetSnippet)}</code><div class="actions"><button type="button" class="secondary" data-action="copy-widget-snippet">Copy 1-line embed snippet</button><button type="button" class="primary" data-action="preview-widget">Test widget live →</button></div></section><section class="panel"><h3>WhatsApp activation</h3><div class="setup-step"><span>1</span><div><strong>Connect the clinic’s number in Kapso</strong><p>Use the clinic-owned account. Save its phone number ID above.</p></div></div><div class="setup-step"><span>2</span><div><strong>Register the clinic webhook</strong><p>Use the Meta payload option and the secret configured on the server. Your deployment guide contains the setup command.</p></div></div><div class="setup-step"><span>3</span><div><strong>Approve the reminder template and test</strong><p>Check booking, cancellation, staff takeover and message delivery from a real patient number before activation.</p></div></div><div class="status-line">${pill(state.status.kapso_configured ? "Credentials configured" : "Credentials missing", state.status.kapso_configured ? "good" : "warn")}${pill(state.status.database === "postgresql" ? "PostgreSQL connected" : "In-memory demo storage", state.status.database === "postgresql" ? "good" : "warn")}${pill(state.status.ai_mode)}</div></section><section class="panel"><div class="panel-heading"><div><h3>Inbound AI Voice Receptionist (Vapi / Bolna / Plivo)</h3><p>Connect your voice AI provider to check live slots, log booking requests with a 5-minute soft hold, and meter monthly call minutes.</p></div>${pill(state.status.voice_tools_configured ? "VOICE_TOOL_KEY configured" : "Set VOICE_TOOL_KEY on server", state.status.voice_tools_configured ? "good" : "warn")}</div><p class="hint">Point your voice agent tool webhook to the Tool URL below with header <code>Authorization: Bearer &lt;VOICE_TOOL_KEY&gt;</code> and <code>clinic_id: ${c.id}</code>. Supported actions: <code>info</code>, <code>availability</code>, and <code>request</code>.</p><div class="copy-row"><code id="voice-tool-url">${esc(voiceUrl)}</code><button type="button" class="secondary" data-action="copy-voice-url">Copy Tool URL</button></div><p class="hint" style="margin-top:12px">Point your provider’s <strong>end-of-call / call-completed webhook</strong> to the Metering URL below to log duration, billable minutes, outcomes, and transcripts automatically in the <strong>Voice AI</strong> tab:</p><div class="copy-row"><code id="voice-webhook-url">${esc(voiceWebhookUrl)}</code><button type="button" class="secondary" data-action="copy-voice-webhook">Copy Metering URL</button></div></section><section class="panel"><div class="panel-heading"><div><h3>Growth scheduling</h3><p>Manage doctor-specific availability, service durations, and specialty presets.</p></div></div><div id="growth-catalog-content"><p class="hint">Loading Growth plan details…</p></div></section>${canManageStaff ? `<section class="panel"><div class="panel-heading"><h3>Clinic staff access</h3><button class="secondary" data-action="new-user">+ Add staff account</button></div><div id="users-list"></div></section>` : ""}${showPasswordPanel ? `<section class="panel password-panel"><h3>Change your password</h3><form id="password-form"><div class="form-grid"><label>Current password<input name="current" type="password" required autocomplete="current-password"></label><label>New password (16+ characters)<input name="new" type="password" required minlength="16" maxlength="128" autocomplete="new-password"></label></div><div class="form-actions"><button class="secondary">Change password & sign out</button></div></form></section>` : ""}`;
+    `<section class="panel"><div class="panel-heading"><div><h3>Approved clinic information</h3><p>This information guides patient replies and appointment availability.</p></div>${state.user.role === "admin" ? '<button class="secondary" data-action="new-clinic">+ Add clinic</button>' : ""}</div>${state.user.role === "receptionist" ? '<p class="hint">Ask the clinic owner to update settings.</p>' : `<form id="settings-form">${clinicFields(c)}<div class="form-actions"><button class="primary">Save clinic settings</button><p class="hint">Schedule changes affect new bookings. Review existing appointments separately.</p></div></form>`}</section><section class="panel"><div class="panel-heading"><div><h3>Embeddable Website Chat &amp; Lead Widget</h3><p>Paste this 1-line script before <code>&lt;/body&gt;</code> on the clinic’s website. Answers approved FAQs, captures callback leads directly into your <strong>Enquiries</strong> tab, and hands off to WhatsApp booking.</p></div>${pill(c.widget_enabled !== false ? "Widget active" : "Widget paused", c.widget_enabled !== false ? "good" : "warn")}</div><code id="widget-embed-code" class="embed-code">${esc(widgetSnippet)}</code><div class="actions"><button type="button" class="secondary" data-action="copy-widget-snippet">Copy 1-line embed snippet</button><button type="button" class="primary" data-action="preview-widget">Test widget live →</button></div></section><section class="panel"><h3>WhatsApp activation</h3><div class="setup-step"><span>1</span><div><strong>Connect the clinic’s number in Kapso</strong><p>Use the clinic-owned account. Save its phone number ID above.</p></div></div><div class="setup-step"><span>2</span><div><strong>Register the clinic webhook</strong><p>Use the Meta payload option and the secret configured on the server. Your deployment guide contains the setup command.</p></div></div><div class="setup-step"><span>3</span><div><strong>Approve the reminder template and test</strong><p>Check booking, cancellation, staff takeover and message delivery from a real patient number before activation.</p></div></div><div class="status-line">${pill(state.status.kapso_configured ? "Credentials configured" : "Credentials missing", state.status.kapso_configured ? "good" : "warn")}${pill(databaseLabel, databaseTone)}${pill(state.status.ai_mode)}</div></section><section class="panel"><div class="panel-heading"><div><h3>Inbound AI Voice Receptionist (Vapi / Bolna / Plivo)</h3><p>Connect your voice AI provider to check live slots, log booking requests with a 5-minute soft hold, and meter monthly call minutes.</p></div>${pill(state.status.voice_tools_configured ? "VOICE_TOOL_KEY configured" : "Set VOICE_TOOL_KEY on server", state.status.voice_tools_configured ? "good" : "warn")}</div><p class="hint">Point your voice agent tool webhook to the Tool URL below with header <code>Authorization: Bearer &lt;VOICE_TOOL_KEY&gt;</code> and <code>clinic_id: ${c.id}</code>. Supported actions: <code>info</code>, <code>availability</code>, and <code>request</code>.</p><div class="copy-row"><code id="voice-tool-url">${esc(voiceUrl)}</code><button type="button" class="secondary" data-action="copy-voice-url">Copy Tool URL</button></div><p class="hint voice-webhook-hint">Point your provider’s <strong>end-of-call / call-completed webhook</strong> to the Metering URL below to log duration, billable minutes, outcomes, and transcripts automatically in the <strong>Voice AI</strong> tab:</p><div class="copy-row"><code id="voice-webhook-url">${esc(voiceWebhookUrl)}</code><button type="button" class="secondary" data-action="copy-voice-webhook">Copy Metering URL</button></div></section><section class="panel"><div class="panel-heading"><div><h3>Growth scheduling</h3><p>Manage doctor-specific availability, service durations, and specialty presets.</p></div></div><div id="growth-catalog-content"><p class="hint">Loading Growth plan details…</p></div></section>${canManageStaff ? `<section class="panel"><div class="panel-heading"><h3>Clinic staff access</h3><button class="secondary" data-action="new-user">+ Add staff account</button></div><div id="users-list"></div></section>` : ""}${showPasswordPanel ? `<section class="panel password-panel"><h3>Change your password</h3><form id="password-form"><div class="form-grid"><label>Current password<input name="current" type="password" required autocomplete="current-password"></label><label>New password (16+ characters)<input name="new" type="password" required minlength="16" maxlength="128" autocomplete="new-password"></label></div><div class="form-actions"><button class="secondary">Change password & sign out</button></div></form></section>` : ""}`;
   renderGrowthCatalog();
   if (canManageStaff)
     api("/api/users")
@@ -932,7 +932,7 @@ function renderReviews() {
         ["Google links sent", s.happy_links_sent, "4–5 star visits"],
         ["Private escalations", s.escalated, "1–3 star visits caught before Google"],
       ];
-      target.innerHTML = `<div class="status-line" style="margin-bottom:16px">${pill(data.review_requests_enabled ? "Auto post-visit check ON" : "Auto post-visit check OFF", data.review_requests_enabled ? "good" : "warn")}${pill(data.google_review_url ? "Google Review link configured" : "Add Google Review link in Settings", data.google_review_url ? "good" : "warn")}</div><div class="metrics">${cards.map(([l, v, sub]) => `<div class="metric"><p>${esc(l)}</p><strong>${esc(v)}</strong><small>${esc(sub)}</small></div>`).join("")}</div>${
+      target.innerHTML = `<div class="status-line review-status">${pill(data.review_requests_enabled ? "Auto post-visit check ON" : "Auto post-visit check OFF", data.review_requests_enabled ? "good" : "warn")}${pill(data.google_review_url ? "Google Review link configured" : "Add Google Review link in Settings", data.google_review_url ? "good" : "warn")}</div><div class="metrics">${cards.map(([l, v, sub]) => `<div class="metric"><p>${esc(l)}</p><strong>${esc(v)}</strong><small>${esc(sub)}</small></div>`).join("")}</div>${
         data.items.length
           ? `<div class="table-wrap"><table><thead><tr><th>Patient</th><th>Rating</th><th>Outcome</th><th>Feedback note</th><th>Requested</th><th></th></tr></thead><tbody>${data.items.map((r) => `<tr><td><strong>${esc(r.patient_name)}</strong><small>${esc(r.contact)} · Appt #${r.appointment_id}</small></td><td>${stars(r.rating)}</td><td>${statusPill(r.status)}</td><td>${esc(r.feedback_note || "—")}</td><td>${esc(stamp(r.created))}</td><td>${r.thread_id ? `<button class="secondary" data-action="open-thread" data-id="${r.thread_id}">Open chat</button>` : ""}</td></tr>`).join("")}</tbody></table></div>`
           : empty("No review checks sent yet", "Mark any appointment as Completed on the Appointments tab to send an automatic 1–5 feedback check.")
@@ -988,7 +988,7 @@ function paintVoice() {
       <div class="metric">
         <p>Minutes used (${esc(u.month)})</p>
         <strong>${u.minutes_used} <small>/ ${u.minutes_included} min</small></strong>
-        <div class="voice-meter ${meterClass}"><i style="width:${meterWidth}%"></i></div>
+        <div class="voice-meter ${meterClass}"><i></i></div>
         <small>${u.usage_percent}% of monthly pack · alert at ${u.alert_threshold_pct}%</small>
       </div>
       <div class="metric">
@@ -1003,7 +1003,7 @@ function paintVoice() {
       </div>
       <div class="metric">
         <p>Active voice pack</p>
-        <strong style="font-size:20px">${esc(u.pack_label.split("—")[0].trim())}</strong>
+        <strong class="voice-pack-price">${esc(u.pack_label.split("—")[0].trim())}</strong>
         <small>${esc(marginText)}</small>
       </div>
     </div>
@@ -1028,6 +1028,8 @@ function paintVoice() {
   }</section>`;
 
   target.innerHTML = `${alertHtml}${cards}${packPanel}${logPanel}`;
+  const meter = target.querySelector(".voice-meter > i");
+  if (meter) meter.style.width = `${meterWidth}%`;
 }
 
 function renderVoice() {
@@ -1070,7 +1072,7 @@ function paintQueue() {
             )
             .join("")}</tbody></table></div>`
         : empty("No tokens issued yet", "Tap “+ Issue token” for a walk-in/phone patient or text TOKEN in Demo/WhatsApp.");
-      return `<section class="queue-card"><div class="panel-heading" style="margin-bottom:0"><div><h3>${esc(s.label)}</h3><p>${esc(s.start)}–${esc(s.end)} · ~${s.avg_minutes} min/patient</p></div><div class="actions"><button type="button" class="secondary" data-action="issue-token" data-session="${esc(s.id)}">+ Issue token</button><button type="button" class="primary" data-action="queue-next" data-session="${esc(s.id)}" ${s.waiting_count === 0 && !s.now_serving ? "disabled" : ""}>Call next →</button></div></div><div class="token-now"><div><small class="eyebrow" style="margin:0">NOW SERVING</small><strong>${s.now_serving ? "#" + s.now_serving : "Idle"}</strong><p>${esc(s.now_serving_patient || "Ready to call next token")}</p></div><div>${pill(`Next #${s.next_token}`, "good")}</div></div><div class="token-stats"><div class="token-stat"><small>Waiting</small><strong>${s.waiting_count}</strong></div><div class="token-stat"><small>Est. wait</small><strong>~${s.estimated_wait_minutes}m</strong></div><div class="token-stat"><small>Capacity left</small><strong>${s.remaining_capacity}/${s.max_tokens}</strong></div></div>${tokenRows}</section>`;
+      return `<section class="queue-card"><div class="panel-heading"><div><h3>${esc(s.label)}</h3><p>${esc(s.start)}–${esc(s.end)} · ~${s.avg_minutes} min/patient</p></div><div class="actions"><button type="button" class="secondary" data-action="issue-token" data-session="${esc(s.id)}">+ Issue token</button><button type="button" class="primary" data-action="queue-next" data-session="${esc(s.id)}" ${s.waiting_count === 0 && !s.now_serving ? "disabled" : ""}>Call next →</button></div></div><div class="token-now"><div><small class="eyebrow">NOW SERVING</small><strong>${s.now_serving ? "#" + s.now_serving : "Idle"}</strong><p>${esc(s.now_serving_patient || "Ready to call next token")}</p></div><div>${pill(`Next #${s.next_token}`, "good")}</div></div><div class="token-stats"><div class="token-stat"><small>Waiting</small><strong>${s.waiting_count}</strong></div><div class="token-stat"><small>Est. wait</small><strong>~${s.estimated_wait_minutes}m</strong></div><div class="token-stat"><small>Capacity left</small><strong>${s.remaining_capacity}/${s.max_tokens}</strong></div></div>${tokenRows}</section>`;
     })
     .join("")}</div>`;
 
@@ -1479,7 +1481,7 @@ document.addEventListener("click", async (event) => {
       if (!call) return;
       modal(
         `Call transcript · ${call.caller_name}`,
-        `<p class="hint" style="margin-bottom:12px">${esc(call.direction)} · ${esc(call.provider)} · ${call.billable_minutes} billable min (${formatDur(call.duration_seconds)}) · ${esc(stamp(call.created))}</p>${call.summary ? `<p style="margin-bottom:12px"><strong>Summary:</strong> ${esc(call.summary)}</p>` : ""}<div class="transcript-box">${esc(call.transcript || "No transcript recorded.")}</div>`,
+        `<p class="hint call-detail">${esc(call.direction)} · ${esc(call.provider)} · ${call.billable_minutes} billable min (${formatDur(call.duration_seconds)}) · ${esc(stamp(call.created))}</p>${call.summary ? `<p class="call-detail"><strong>Summary:</strong> ${esc(call.summary)}</p>` : ""}<div class="transcript-box">${esc(call.transcript || "No transcript recorded.")}</div>`,
       );
     } else if (action === "simulate-voice-call") {
       modal(
@@ -1991,7 +1993,7 @@ $("#refresh").addEventListener("click", () =>
       $("#login-form [name=username]").value = "admin";
     }
     if (cfg.clerk_enabled && cfg.clerk_publishable_key) {
-      await initClerk(cfg.clerk_publishable_key);
+      await initClerk(cfg.clerk_publishable_key, cfg.clerk_frontend_origin);
       if (clerkInstance && clerkInstance.user) {
         state.user = await api("/api/auth/me");
         await launch();

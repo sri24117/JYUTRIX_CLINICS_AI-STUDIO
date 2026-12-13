@@ -3,6 +3,9 @@ on: [push, pull_request]
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      TEST_DATABASE_URL: postgresql://jyutrix:testonly@127.0.0.1:5432/jyutrix_test
+      REQUIRE_TEST_DATABASE: "1"
     services:
       postgres:
         image: postgres:16
@@ -25,8 +28,22 @@ jobs:
       - run: npm run lint
       # Webhook parsing, the signed route against a mock Kapso API, and the database save tests.
       - run: npm test
+      - name: Verify PostgreSQL backup and restore
         env:
-          TEST_DATABASE_URL: postgresql://jyutrix:testonly@localhost:5432/jyutrix_test
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          trap 'rm -f "$work/backup.dump" "$work/source" "$work/restored"; rmdir "$work"' EXIT
+          docker exec "$POSTGRES_CONTAINER" pg_dump -U jyutrix -Fc jyutrix_test > "$work/backup.dump"
+          docker exec "$POSTGRES_CONTAINER" createdb -U jyutrix jyutrix_restore_test
+          docker exec -i "$POSTGRES_CONTAINER" pg_restore -U jyutrix --single-transaction --exit-on-error -d jyutrix_restore_test < "$work/backup.dump"
+          for pair in "jyutrix_test source" "jyutrix_restore_test restored"; do
+            read -r database output <<< "$pair"
+            docker exec -i "$POSTGRES_CONTAINER" psql -XAt -v ON_ERROR_STOP=1 -U jyutrix -d "$database" < scripts/backup-verification.sql > "$work/$output"
+          done
+          diff -u "$work/source" "$work/restored"
+          docker exec "$POSTGRES_CONTAINER" dropdb -U jyutrix jyutrix_restore_test
       - name: Start demo server
         run: |
           APP_MODE=demo PORT=8001 ADMIN_PASSWORD=ui-test-password-12345 npx tsx server.ts > server.log 2>&1 &

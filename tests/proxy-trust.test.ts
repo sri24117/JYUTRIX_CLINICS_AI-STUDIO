@@ -46,7 +46,7 @@ test("widget lead limit holds when X-Forwarded-For is spoofed", async () => {
     const statuses: number[] = [];
     for (let i = 1; i <= 11; i++) {
       statuses.push(
-        await post(server.base, "/api/public/widget/1/lead", { name: "Test Lead", contact: "9876543210" }, `198.51.100.${i}, 203.0.113.7`),
+        await post(server.base, "/api/public/widget/1/lead", { name: "Test Lead", contact: "9876543210", consent: true }, `198.51.100.${i}, 203.0.113.7`),
       );
     }
     assert.ok(statuses.slice(0, 10).every((s) => s === 200 || s === 201), JSON.stringify(statuses));

@@ -12,43 +12,6 @@
 
   var initialClinicId = scriptEl && scriptEl.getAttribute("data-clinic-id");
 
-  var STYLES = [
-    ":host { all: initial; font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: #16232a; }",
-    "* { box-sizing: border-box; }",
-    ".jw-launcher { position: fixed; right: 20px; bottom: 20px; z-index: 2147483000; display: inline-flex; align-items: center; gap: 8px; background: #136859; color: #ffffff; border: 0; border-radius: 999px; padding: 12px 18px; font-size: 14px; font-weight: 600; cursor: pointer; box-shadow: 0 10px 28px rgba(19, 104, 89, 0.28); transition: transform 0.12s ease, background 0.12s ease; }",
-    ".jw-launcher:hover { background: #0e5347; transform: translateY(-1px); }",
-    ".jw-dot { width: 8px; height: 8px; border-radius: 50%; background: #7ae2be; display: inline-block; }",
-    ".jw-panel { position: fixed; right: 20px; bottom: 76px; z-index: 2147483000; width: 356px; max-width: calc(100vw - 24px); max-height: min(600px, calc(100vh - 96px)); background: #ffffff; border: 1px solid #d7e2df; border-radius: 16px; box-shadow: 0 18px 46px rgba(16, 39, 32, 0.2); display: flex; flex-direction: column; overflow: hidden; }",
-    ".jw-panel[hidden] { display: none; }",
-    ".jw-head { background: #136859; color: #ffffff; padding: 14px 16px; display: flex; align-items: center; justify-content: space-between; gap: 10px; }",
-    ".jw-head-title { font-size: 15px; font-weight: 650; line-height: 1.25; }",
-    ".jw-head-sub { font-size: 11px; opacity: 0.88; margin-top: 2px; }",
-    ".jw-close { background: rgba(255,255,255,0.16); color: #ffffff; border: 0; width: 28px; height: 28px; border-radius: 8px; cursor: pointer; font-size: 14px; }",
-    ".jw-tabs { display: flex; border-bottom: 1px solid #e0e8e8; background: #f5f8f7; }",
-    ".jw-tab { flex: 1; border: 0; background: transparent; padding: 10px 8px; font-size: 12px; font-weight: 600; color: #5b6d74; cursor: pointer; border-bottom: 2px solid transparent; }",
-    ".jw-tab.active { color: #136859; border-bottom-color: #136859; background: #ffffff; }",
-    ".jw-body { padding: 14px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 10px; background: #fafcfb; }",
-    ".jw-msg { max-width: 88%; padding: 9px 12px; border-radius: 11px; font-size: 13px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }",
-    ".jw-msg.bot { background: #ffffff; border: 1px solid #e0e8e8; color: #16232a; align-self: flex-start; }",
-    ".jw-msg.user { background: #e3f2ec; color: #0e4a3f; align-self: flex-end; }",
-    ".jw-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }",
-    ".jw-chip { background: #ffffff; border: 1px solid #c9dcd5; color: #136859; border-radius: 999px; padding: 5px 10px; font-size: 11px; font-weight: 600; cursor: pointer; }",
-    ".jw-chip:hover { background: #e3f2ec; }",
-    ".jw-ask-form { display: flex; gap: 6px; padding: 10px 12px; border-top: 1px solid #e0e8e8; background: #ffffff; }",
-    ".jw-input { flex: 1; padding: 9px 10px; border: 1px solid #d7e2df; border-radius: 8px; font-size: 13px; font-family: inherit; color: #16232a; background: #ffffff; }",
-    ".jw-btn { background: #136859; color: #ffffff; border: 0; border-radius: 8px; padding: 9px 13px; font-size: 12px; font-weight: 600; cursor: pointer; }",
-    ".jw-btn:disabled { opacity: 0.55; cursor: wait; }",
-    ".jw-lead-form { display: flex; flex-direction: column; gap: 10px; }",
-    ".jw-label { font-size: 11px; font-weight: 600; color: #54666a; display: flex; flex-direction: column; gap: 4px; }",
-    ".jw-textarea { padding: 9px 10px; border: 1px solid #d7e2df; border-radius: 8px; font-size: 13px; font-family: inherit; min-height: 68px; resize: vertical; color: #16232a; }",
-    ".jw-status { font-size: 12px; padding: 9px 11px; border-radius: 8px; background: #e3f2ec; color: #136859; }",
-    ".jw-status.error { background: #fcebed; color: #af3948; }",
-    ".jw-footer { padding: 10px 12px; border-top: 1px solid #e0e8e8; background: #f5f8f7; display: flex; align-items: center; justify-content: space-between; gap: 8px; }",
-    ".jw-wa { display: inline-flex; align-items: center; justify-content: center; gap: 6px; background: #1f8a5b; color: #ffffff; text-decoration: none; font-size: 12px; font-weight: 600; padding: 7px 11px; border-radius: 8px; }",
-    ".jw-wa:hover { background: #166e47; }",
-    ".jw-credit { font-size: 10px; color: #7a8a90; }",
-  ].join("\n");
-
   function el(tag, className, text) {
     var node = document.createElement(tag);
     if (className) node.className = className;
@@ -78,9 +41,10 @@
     host.id = "jyutrix-widget-host";
     document.body.appendChild(host);
     var shadow = host.attachShadow({ mode: "open" });
-    var styleTag = document.createElement("style");
-    styleTag.textContent = STYLES;
-    shadow.appendChild(styleTag);
+    var stylesheet = document.createElement("link");
+    stylesheet.rel = "stylesheet";
+    stylesheet.href = origin + "/widget.css";
+    shadow.appendChild(stylesheet);
 
     var launcher = el("button", "jw-launcher");
     launcher.type = "button";
@@ -266,7 +230,22 @@
       svcInput.placeholder = "e.g. Dental checkup tomorrow evening";
       svcLbl.appendChild(svcInput);
 
+      var notice = el("p", "jw-notice", "For callback requests only. For emergencies, seek immediate care. Please leave out medical information.");
+      var consentLabel = el("label", "jw-consent");
+      var consentInput = el("input");
+      consentInput.type = "checkbox";
+      consentInput.name = "consent";
+      consentInput.required = true;
+      consentLabel.appendChild(consentInput);
+      consentLabel.appendChild(el("span", "", "I agree to the clinic using these details to contact me about this request."));
+
+      var privacyLink = el("a", "jw-privacy", "Privacy notice");
+      privacyLink.href = origin + "/privacy";
+      privacyLink.target = "_blank";
+      privacyLink.rel = "noopener noreferrer";
+
       var statusBox = el("div", "jw-status");
+      statusBox.setAttribute("role", "status");
       statusBox.hidden = true;
 
       var submitBtn = el("button", "jw-btn", "Request callback");
@@ -275,11 +254,15 @@
       leadForm.appendChild(nameLbl);
       leadForm.appendChild(phoneLbl);
       leadForm.appendChild(svcLbl);
+      leadForm.appendChild(notice);
+      leadForm.appendChild(consentLabel);
+      leadForm.appendChild(privacyLink);
       leadForm.appendChild(statusBox);
       leadForm.appendChild(submitBtn);
 
       leadForm.addEventListener("submit", async function (ev) {
         ev.preventDefault();
+        if (!consentInput.checked || submitBtn.disabled) return;
         submitBtn.disabled = true;
         statusBox.hidden = true;
         try {
@@ -292,6 +275,7 @@
                 name: nameInput.value.trim(),
                 contact: phoneInput.value.trim(),
                 service_interest: svcInput.value.trim(),
+                consent: consentInput.checked,
               }),
             },
           );

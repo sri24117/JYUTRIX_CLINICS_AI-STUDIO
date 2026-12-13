@@ -5,20 +5,21 @@
 # Variables to set in Coolify (Environment Variables tab):
 #   POSTGRES_PASSWORD  random, URL-safe (hex)          required
 #   ADMIN_PASSWORD     random, 16+ characters           required
-#   PUBLIC_URL         defaults to https://jyutrix.cloud
-#   ADMIN_EMAIL, CLERK_*, KAPSO_*, VOICE_TOOL_KEY   optional, add later
+#   PUBLIC_URL         public HTTPS URL                 required
+#   KAPSO_API_KEY and KAPSO_WEBHOOK_SECRET              required
+#   ADMIN_EMAIL, CLERK_*, VOICE_TOOL_KEY                optional
 
 x-app-env: &app-env
   APP_MODE: ${APP_MODE:-production}
   PORT: "3000"
-  DATABASE_URL: postgresql://jyutrix:${POSTGRES_PASSWORD}@db:5432/jyutrix
-  ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+  DATABASE_URL: postgresql://jyutrix:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@db:5432/jyutrix
+  ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD}
   ADMIN_EMAIL: ${ADMIN_EMAIL:-}
-  PUBLIC_URL: ${PUBLIC_URL:-https://jyutrix.cloud}
+  PUBLIC_URL: ${PUBLIC_URL:?Set PUBLIC_URL}
   CLERK_PUBLISHABLE_KEY: ${CLERK_PUBLISHABLE_KEY:-}
   CLERK_SECRET_KEY: ${CLERK_SECRET_KEY:-}
-  KAPSO_API_KEY: ${KAPSO_API_KEY:-}
-  KAPSO_WEBHOOK_SECRET: ${KAPSO_WEBHOOK_SECRET:-}
+  KAPSO_API_KEY: ${KAPSO_API_KEY:?Set KAPSO_API_KEY}
+  KAPSO_WEBHOOK_SECRET: ${KAPSO_WEBHOOK_SECRET:?Set KAPSO_WEBHOOK_SECRET}
   KAPSO_API_VERSION: ${KAPSO_API_VERSION:-v24.0}
   REMINDER_TEMPLATE: ${REMINDER_TEMPLATE:-jyutrix_appointment_reminder}
   REMINDER_BUTTON_TEMPLATE: ${REMINDER_BUTTON_TEMPLATE:-jyutrix_appointment_reminder_buttons}
@@ -34,7 +35,7 @@ services:
     environment:
       POSTGRES_DB: jyutrix
       POSTGRES_USER: jyutrix
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:

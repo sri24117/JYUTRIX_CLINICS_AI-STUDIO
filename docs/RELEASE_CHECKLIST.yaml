@@ -1,0 +1,24 @@
+# Copy this record per release and store it with the deployment evidence.
+target_environment: null
+commit_or_image_digest: null
+previous_commit_or_image_digest: null
+operator: null
+completed_at_with_timezone: null
+database_backup_reference: null
+staging_restore_evidence: null
+http_health: null
+database_health: null
+worker_heartbeat: null
+whatsapp_webhook: null
+failed_job_count: null
+uncertain_job_count: null
+tls_certificate_expiry: null
+proxy_hops: null
+app_process_count: null
+public_proxy_count: null
+alert_owner: null
+alert_destination: null
+alert_test_evidence: null
+clinic_acceptance_reference: null
+rollback_owner: null
+decision: pending

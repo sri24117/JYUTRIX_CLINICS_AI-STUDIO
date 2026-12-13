@@ -8,6 +8,19 @@ import { fileURLToPath } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 export const TEST_ADMIN_PASSWORD = "access-test-password-12345";
+export const productionTestEnv = {
+  APP_MODE: "production",
+  ADMIN_PASSWORD: TEST_ADMIN_PASSWORD,
+  PUBLIC_URL: "https://clinic.example.test",
+  KAPSO_API_KEY: "test-only-api-key",
+  KAPSO_WEBHOOK_SECRET: "test-only-webhook-secret",
+  REMINDER_TEMPLATE: "test_reminder",
+  TEMPLATE_LANGUAGE: "en_US",
+  RETENTION_DAYS: "90",
+  TRUST_PROXY_HOPS: "0",
+  CLERK_PUBLISHABLE_KEY: "",
+  CLERK_SECRET_KEY: "",
+};
 
 export async function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {

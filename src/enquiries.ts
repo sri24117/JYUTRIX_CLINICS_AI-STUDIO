@@ -60,7 +60,12 @@ export function addEvent(
   extra: { outcome?: string } = {},
 ): void {
   const event = { t: nowSec(), type: kind, actor, text, ...extra };
-  enquiry.events = [...(enquiry.events || []), event].slice(-MAX_EVENTS);
+  const events = enquiry.events || [];
+  const recent = [...events, event].slice(-MAX_EVENTS);
+  const callbackConsent = events.find((entry) => entry.type === "consent" && entry.actor === "website_widget");
+  enquiry.events = callbackConsent && !recent.includes(callbackConsent)
+    ? [callbackConsent, ...recent.slice(1)]
+    : recent;
 }
 
 export function findEnquiry(clinicId: number, contact: string): Enquiry | null {

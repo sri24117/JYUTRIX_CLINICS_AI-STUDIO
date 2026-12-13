@@ -28,6 +28,15 @@ test("banned claims are gone", () => {
   }
 });
 
+test("the clinic app never shows a real clinic or doctor as an example", () => {
+  for (const file of ["frontend/app.js", "frontend/index.html", "frontend/widget.js"]) {
+    const text = fs.readFileSync(path.join(ROOT, file), "utf8");
+    for (const name of ["Smile Care", "Dr. Rao"]) {
+      assert.ok(!text.includes(name), `${file} still shows "${name}"`);
+    }
+  }
+});
+
 test("example chat uses placeholders", () => {
   assert.ok(home.includes("Your Clinic"));
   assert.ok(home.includes("Dr. Sharma (example)"));

@@ -71,7 +71,7 @@ import {
 } from "./src/voice.js";
 import { RECALL_TEMPLATES, findRecallCandidates, launchRecallCampaign } from "./src/recalls.js";
 import { advanceQueueSession, getQueueBoard, getTokenSessions, issueQueueToken } from "./src/queue.js";
-import { computeReadiness, enableAutomation, setSignoff } from "./src/readiness.js";
+import { clearSignoff, computeReadiness, enableAutomation, setSignoff } from "./src/readiness.js";
 import { exportPerformanceCsv, performanceReport, resolvePeriod } from "./src/reports.js";
 import { normalizeKapsoPayload, normalizeMetaPayload, verifyKapsoSignature, webhookPayloadKind } from "./src/kapso.js";
 import {
@@ -334,6 +334,7 @@ function applyPresetToClinic(clinic: Clinic, presetId: string, replaceFaqs = fal
     }
   }
   clinic.vertical = preset.id;
+  clearSignoff(clinic, "prices_checked");
   return { preset, addedServices, skippedCap };
 }
 
@@ -825,7 +826,8 @@ app.post(
       services: Array.isArray(b.services) && b.services.length ? b.services : ["General consultation"],
       faqs: Array.isArray(b.faqs) ? b.faqs : [],
       number_id: b.number_id || null,
-      enabled: Boolean(b.enabled),
+      // New clinics start paused: automation is switched on from Go-live setup once it is complete.
+      enabled: false,
       template_approved: Boolean(b.template_approved),
       reminder_buttons_approved: Boolean(b.reminder_buttons_approved),
       plan: String(b.plan || "Pilot"),
@@ -872,6 +874,8 @@ app.put(
     const previousPlan = planName(clinic.plan);
     const { doctors, services } = ensureCatalog(clinic);
     const b = req.body || {};
+    const before = structuredClone(clinic);
+    const turningOn = Boolean(b.enabled) && !clinic.enabled;
     const targetPlan = req.principal!.role === "admin" && b.plan ? String(b.plan) : clinic.plan;
     const tempClinic = { ...clinic, plan: targetPlan };
     const limits = limitsFor(tempClinic);
@@ -911,7 +915,7 @@ app.put(
     if (b.booking_mode !== undefined && ["slots", "tokens", "hybrid"].includes(String(b.booking_mode))) {
       clinic.booking_mode = String(b.booking_mode) as Clinic["booking_mode"];
     }
-    clinic.enabled = Boolean(b.enabled);
+    if (!b.enabled) clinic.enabled = false;
     clinic.template_approved = Boolean(b.template_approved);
     clinic.reminder_buttons_approved = Boolean(b.reminder_buttons_approved);
     if (req.principal!.role === "admin") {
@@ -920,6 +924,16 @@ app.put(
       clinic.monthly_fee = Number(b.monthly_fee ?? clinic.monthly_fee);
       clinic.monthly_limit = Number(b.monthly_limit ?? clinic.monthly_limit);
       clinic.pilot_end = b.pilot_end ?? null;
+    }
+    if (turningOn) {
+      try {
+        enableAutomation(clinic, req.principal!.username);
+      } catch (err) {
+        // Nothing in this save is kept when the checklist refuses it.
+        for (const key of Object.keys(clinic)) delete (clinic as unknown as Record<string, unknown>)[key];
+        Object.assign(clinic, before);
+        throw err;
+      }
     }
 
     if (previousPlan === "Starter") {

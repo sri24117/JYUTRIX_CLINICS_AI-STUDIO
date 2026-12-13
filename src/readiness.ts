@@ -10,6 +10,14 @@ import {
   nowSec,
 } from "./store.js";
 
+// Set-up checks only the clinic can confirm. Automation can't be switched on until they are done.
+export const SETUP_SIGNOFFS: Record<string, [string, string]> = {
+  prices_checked: [
+    "Service prices and FAQ answers checked with the clinic",
+    "Patients are told these prices and answers as the clinic's own. Specialty templates fill in example prices and answers, so check every one with the clinic before switching automation on.",
+  ],
+};
+
 export const SIGNOFFS: Record<string, [string, string]> = {
   staff_trained: [
     "Reception staff are trained",
@@ -55,6 +63,21 @@ function makeItem(
   };
 }
 
+function signoffItem(
+  key: string,
+  phase: "setup" | "launch",
+  title: string,
+  detail: string,
+  signoffs: Record<string, { by: string; at: number }>,
+) {
+  const item = makeItem(key, phase, title, detail, Boolean(signoffs[key]), { kind: "manual" });
+  if (signoffs[key]) {
+    item.signed_by = signoffs[key].by;
+    item.signed_at = signoffs[key].at;
+  }
+  return item;
+}
+
 export function computeReadiness(clinic: Clinic, nowInput?: number) {
   const now = Math.floor(nowInput || nowSec());
   const cid = clinic.id;
@@ -93,11 +116,12 @@ export function computeReadiness(clinic: Clinic, nowInput?: number) {
     makeItem(
       "faqs",
       "setup",
-      "Approved FAQs added",
+      "FAQ answers added",
       "Add the answers the clinic has approved (five or more is a good start). Anything else goes to staff.",
       (clinic.faqs || []).length >= 1,
       { view: "settings" },
     ),
+    ...Object.entries(SETUP_SIGNOFFS).map(([key, [title, detail]]) => signoffItem(key, "setup", title, detail, signoffs)),
     makeItem(
       "plan_active",
       "setup",
@@ -179,12 +203,7 @@ export function computeReadiness(clinic: Clinic, nowInput?: number) {
   );
 
   for (const [key, [title, detail]] of Object.entries(SIGNOFFS)) {
-    const item = makeItem(key, "launch", title, detail, Boolean(signoffs[key]), { kind: "manual" });
-    if (signoffs[key]) {
-      item.signed_by = signoffs[key].by;
-      item.signed_at = signoffs[key].at;
-    }
-    items.push(item);
+    items.push(signoffItem(key, "launch", title, detail, signoffs));
   }
 
   items.push(
@@ -215,7 +234,7 @@ export function computeReadiness(clinic: Clinic, nowInput?: number) {
 }
 
 export function setSignoff(clinic: Clinic, key: string, done: boolean, actor: string): void {
-  if (!SIGNOFFS[key]) {
+  if (!SIGNOFFS[key] && !SETUP_SIGNOFFS[key]) {
     throw new HttpError(404, "Unknown onboarding item");
   }
   const current = { ...(clinic.onboarding?.signoffs || {}) };
@@ -244,4 +263,12 @@ export function enableAutomation(clinic: Clinic, actor: string): void {
   }
   clinic.enabled = true;
   db.audit(actor, "clinic.automation_enabled", clinic.id, clinic.id);
+}
+
+/** Drops a clinic's confirmation of `key` (when what it confirmed has changed). */
+export function clearSignoff(clinic: Clinic, key: string): void {
+  if (!clinic.onboarding?.signoffs?.[key]) return;
+  const current = { ...clinic.onboarding.signoffs };
+  delete current[key];
+  clinic.onboarding = { ...clinic.onboarding, signoffs: current };
 }

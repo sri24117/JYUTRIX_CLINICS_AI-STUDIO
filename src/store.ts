@@ -241,6 +241,8 @@ export interface SalesLead {
   status: "new" | "contacted" | "qualified" | "won" | "closed";
   consent: boolean;
   created: number;
+  /** last stage change by staff; counts as activity for retention */
+  updated?: number;
 }
 
 export interface AuditLog {

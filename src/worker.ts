@@ -209,12 +209,79 @@ function applySendResult(
   if (msg) msg.status = "failed";
 }
 
+// ---------------------------------------------------------------------------------------------
+// Retention. Once a day, delete live patient content that has been kept longer than RETENTION_DAYS
+// (default 90): message text, finished job payloads, enquiry records and public sales leads with no
+// activity in the period. Like patient deletion, removing a row from memory removes it from
+// PostgreSQL at the next save. Appointments (staff-entered attendance and payments), the audit log
+// and demo conversations are kept.
+// ---------------------------------------------------------------------------------------------
+
+const DEFAULT_RETENTION_DAYS = 90;
+const DAY_SECONDS = 24 * 3600;
+/** Jobs in these states still have work to do, however old they are. */
+const UNFINISHED_JOB_STATUSES = ["pending", "retry", "dispatching"];
+
+/** RETENTION_DAYS as a whole number of days; unset, 0, negative or not a number means 90. */
+export function retentionDays(): number {
+  const days = Math.floor(Number(process.env.RETENTION_DAYS));
+  return Number.isFinite(days) && days > 0 ? days : DEFAULT_RETENTION_DAYS;
+}
+
+/** Deletes live data older than the retention period. Returns true if anything was deleted. */
+export function applyRetention(now: number): boolean {
+  const days = retentionDays();
+  const cutoff = now - days * DAY_SECONDS;
+  const demoThreads = new Set(db.threads.filter((t) => t.channel === "demo").map((t) => t.id));
+  const isDemo = (threadId: number | null | undefined) => threadId != null && demoThreads.has(threadId);
+
+  const before = {
+    messages: db.messages.length,
+    jobs: db.jobs.length,
+    enquiries: db.enquiries.length,
+    leads: db.leads.length,
+  };
+  db.messages = db.messages.filter((m) => isDemo(m.thread_id) || m.created >= cutoff);
+  db.jobs = db.jobs.filter(
+    (j) =>
+      isDemo(j.thread_id) ||
+      UNFINISHED_JOB_STATUSES.includes(j.status) ||
+      Math.max(j.created, j.due || 0) >= cutoff,
+  );
+  db.enquiries = db.enquiries.filter((e) => isDemo(e.thread_id) || e.last_activity >= cutoff);
+  db.leads = db.leads.filter((l) => Math.max(l.created, l.updated || 0) >= cutoff);
+
+  const removed = {
+    messages: before.messages - db.messages.length,
+    jobs: before.jobs - db.jobs.length,
+    enquiries: before.enquiries - db.enquiries.length,
+    leads: before.leads - db.leads.length,
+  };
+  if (Object.values(removed).every((n) => n === 0)) return false;
+  // Counts only: the audit log must not keep the content that was just deleted.
+  db.audit(
+    "system",
+    "retention.applied",
+    `days=${days} messages=${removed.messages} jobs=${removed.jobs} enquiries=${removed.enquiries} leads=${removed.leads}`,
+  );
+  return true;
+}
+
+let lastRetentionRun = 0;
+/** Runs applyRetention at most once a day: on the first worker tick after startup, then daily. */
+export function runRetentionIfDue(now: number): boolean {
+  if (now - lastRetentionRun < DAY_SECONDS) return false;
+  lastRetentionRun = now;
+  return applyRetention(now);
+}
+
 export async function runWorkerTick(): Promise<void> {
   if (running) return;
   running = true;
   try {
     db.workerHeartbeat = nowSec();
     let changed = expireWaitlistOffers();
+    if (runRetentionIfDue(nowSec())) changed = true;
 
     const now = nowSec();
     const dueJobs = db.jobs

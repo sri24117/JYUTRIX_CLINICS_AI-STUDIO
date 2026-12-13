@@ -1,5 +1,5 @@
 import { Pool } from "pg";
-import { db, nowSec } from "./store.js";
+import { APP_MODE, db, nowSec } from "./store.js";
 
 function normalizeDatabaseUrl(raw: string): string {
   // Convert legacy SQLAlchemy URL format (postgresql+psycopg://) to standard pg URL
@@ -237,7 +237,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_live_active_slot
 
 export async function initPersistence(): Promise<void> {
   if (!isPostgresConfigured()) {
-    console.log("[Jyutrix] DATABASE_URL not set — running with in-memory storage");
+    if (APP_MODE === "production") {
+      // In memory, every restart or redeploy would silently lose all clinic and patient data.
+      throw new Error(
+        "DATABASE_URL is required when APP_MODE=production. Set it to the PostgreSQL connection string; " +
+          "in-memory storage is only for APP_MODE=demo.",
+      );
+    }
+    console.log("[Jyutrix] DATABASE_URL not set — running with in-memory storage (demo only)");
     return;
   }
 

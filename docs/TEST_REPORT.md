@@ -25,6 +25,8 @@ npm test       # every tests/*.test.ts file
 | `tests/status.test.ts` | The public `/health` reveals only `{"status":"ok"}`; the status panel describes the bot as rules and approved FAQs only. |
 | `tests/kapso-webhook.test.ts` | Kapso and Meta webhook payloads are parsed correctly; the signed webhook route works end to end against a mock Kapso API (booking reply, STOP confirmation, Meta format). |
 | `tests/receptionist-answers.test.ts` | FAQ matching and fee answers. |
+| `tests/retention.test.ts` | The daily retention pass deletes live messages, finished jobs, and enquiries and sales leads older than `RETENTION_DAYS`; keeps recent data, unfinished jobs, demo conversations, appointments and the audit log; runs at most once a day; treats an unset, `0` or invalid `RETENTION_DAYS` as 90. |
+| `tests/startup.test.ts` | With `APP_MODE=production` and no `DATABASE_URL`, the server exits with an error instead of running in memory. |
 | `tests/persistence.test.ts` | Saves write only changed rows, fall back to a full rewrite when needed, prune expired rows, and restart cleanly. Needs `TEST_DATABASE_URL`. |
 | `tests/ui-smoke.cjs` | The clinic workspace in jsdom: login, overview, confirmed booking, settings, HTML escaping, inbox takeover, staff reply, delivery view, logout. |
 

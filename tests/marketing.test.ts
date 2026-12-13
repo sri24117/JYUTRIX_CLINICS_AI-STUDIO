@@ -95,3 +95,11 @@ test("menu links stay on phones", () => {
   const css = fs.readFileSync(path.join(ROOT, "frontend", "marketing.css"), "utf8");
   assert.doesNotMatch(css, /\.nav-link\{display:none\}/);
 });
+
+test("the privacy page says what is really deleted, and when", async () => {
+  const privacy = await (await fetch(`${server.base}/privacy`)).text();
+  assert.ok(!privacy.includes("do not yet delete"), "privacy page still says nothing is deleted on a schedule");
+  assert.ok(privacy.includes("deleted automatically 90 days"));
+  assert.ok(privacy.includes("Appointment records"), "it must say appointments are kept");
+  assert.ok(!privacy.includes("agrees a different period"), "the period is one server setting, not per clinic");
+});

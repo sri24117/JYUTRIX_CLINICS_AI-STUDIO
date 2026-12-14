@@ -9,6 +9,7 @@
   },
   "scripts": {
     "dev": "tsx server.ts",
+    "dev:kapso-sandbox": "node --env-file=.env.kapso-sandbox.local --import tsx server.ts",
     "start": "tsx server.ts",
     "build": "tsc --noEmit",
     "lint": "tsc --noEmit && node --check frontend/app.js && node --check frontend/marketing.js && node --check frontend/widget.js",

@@ -121,6 +121,7 @@ beforeEach(() => {
   db.jobs = [];
   db.enquiries = [];
   db.leads = [];
+  db.voice_calls = [];
   db.appointments = [];
   db.audits = [];
 });
@@ -152,6 +153,17 @@ test("enquiries and sales leads with no activity in the period are deleted", () 
   applyRetention(now);
   assert.deepEqual(ids(db.enquiries), [2]);
   assert.deepEqual(ids(db.leads), [2, 3], "a lead whose stage changed recently is still active");
+});
+
+test("voice retention removes old live transcripts and keeps recent and demo records", () => {
+  db.voice_calls = [
+    { id: 1, provider: "vapi", created: ago(92), ended_at: ago(91), transcript: "old" },
+    { id: 2, provider: "vapi", created: ago(20), ended_at: ago(20), transcript: "recent" },
+    { id: 3, provider: "demo", created: ago(120), ended_at: ago(120), transcript: "demo" },
+  ] as typeof db.voice_calls;
+  assert.equal(applyRetention(now), true);
+  assert.deepEqual(ids(db.voice_calls), [2, 3]);
+  assert.match(db.audits.at(-1)?.target || "", /voice_calls=1/);
 });
 
 test("demo conversations, appointments and the audit log are never touched", () => {

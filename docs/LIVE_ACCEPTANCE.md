@@ -47,7 +47,7 @@ For each check, record the timestamp, observed result, evidence reference and **
 | H1 | Reception enters phone and walk-in appointments into the shared workspace. The clinic approves hours, address, fees, services, FAQs, urgent routing and staff coverage. | |
 | H2 | The clinic approves privacy, callback and WhatsApp consent, retention, deletion, reminder and recall wording and policies. | |
 | H3 | Record the pilot scope, allowance, support hours, subscription and renewal. Confirm a named backup operator. | |
-| H4 | Reception and the owner complete training and a drill that pauses automation and switches to manual reception. | |
+| H4 | Reception and the owner use **Go-live setup → Pause automation**. Verify the next test message reaches the inbox, manual staff replies still deliver, and pending automated replies and reminders are cancelled. Sends already handed to Kapso may finish. | |
 
 ## Release decision
 

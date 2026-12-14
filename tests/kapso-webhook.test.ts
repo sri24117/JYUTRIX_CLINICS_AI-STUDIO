@@ -9,6 +9,7 @@ import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { normalizeKapsoPayload, normalizeMetaPayload, webhookPayloadKind } from "../src/kapso.js";
+import { login, startServer, TEST_ADMIN_PASSWORD } from "./helpers/server.js";
 
 const NUMBER_ID = "555000111222";
 const TESTER = "919999900001";
@@ -59,6 +60,72 @@ const metaInbound = (id: string, text: string): Json => ({
       ],
     },
   ],
+});
+
+test("local sandbox exposes only its signed webhook and replies only to the tester", async () => {
+  const sent: Json[] = [];
+  const mock = http.createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    sent.push(JSON.parse(raw));
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ messages: [{ id: "wamid.SANDBOX-REPLY" }] }));
+  });
+  await new Promise<void>((resolve) => mock.listen(0, "127.0.0.1", resolve));
+  const providerPort = (mock.address() as net.AddressInfo).port;
+  const webhookPort = await freePort();
+  const receiver = `http://127.0.0.1:${webhookPort}`;
+  let app: Awaited<ReturnType<typeof startServer>> | undefined;
+  try {
+    app = await startServer({
+      KAPSO_SANDBOX_PHONE_NUMBER_ID: NUMBER_ID,
+      KAPSO_SANDBOX_TEST_PHONE: `+${TESTER}`,
+      KAPSO_SANDBOX_CLINIC_PHONE: "+919999900010",
+      KAPSO_SANDBOX_WEBHOOK_PORT: String(webhookPort),
+      KAPSO_WEBHOOK_SECRET: SECRET,
+      KAPSO_API_KEY: "mock-provider-key",
+      KAPSO_BASE_URL: `http://127.0.0.1:${providerPort}`,
+    });
+    const admin = await login(app.base, "admin", TEST_ADMIN_PASSWORD);
+    const [clinic] = await admin.ok("GET", "/api/clinics");
+    assert.equal(clinic.number_id, NUMBER_ID);
+    assert.equal(clinic.phone, "+919999900010");
+    assert.equal((await fetch(receiver + "/app")).status, 404);
+    assert.equal((await fetch(receiver + "/api/auth/login", { method: "POST" })).status, 404);
+    const send = (body: Json, signed = true) => {
+      const raw = JSON.stringify(body);
+      return fetch(receiver + "/webhooks/kapso/1", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Webhook-Event": "whatsapp.message.received",
+          "X-Webhook-Signature": signed ? crypto.createHmac("sha256", SECRET).update(raw).digest("hex") : "",
+        },
+        body: raw,
+      });
+    };
+    const denied = await send(kapsoInbound("wamid.SANDBOX-DENIED", "Hi"), false);
+    assert.equal(denied.status, 401);
+    await denied.json();
+    const other = await send(kapsoInbound("wamid.SANDBOX-OTHER", "Hi", { from: "919999900002" }));
+    assert.equal(other.status, 200);
+    assert.deepEqual(await other.json(), { ok: true, accepted: 0 });
+    assert.deepEqual(await admin.ok("GET", "/api/threads?clinic_id=1"), []);
+
+    const allowed = await send(kapsoInbound("wamid.SANDBOX-TESTER", "Hi", {
+      timestamp: String(Math.floor(Date.now() / 1000)),
+    }));
+    assert.equal(allowed.status, 200);
+    assert.deepEqual(await allowed.json(), { ok: true, accepted: 1 });
+    const reply = await waitFor(() => sent[0], "sandbox reply from the mock");
+    assert.equal(reply.to, TESTER);
+    assert.equal(reply.type, "text");
+    const threads = await admin.ok("GET", "/api/threads?clinic_id=1");
+    assert.deepEqual(threads.map((thread: Json) => thread.contact), [TESTER]);
+  } finally {
+    await app?.stop();
+    await new Promise<void>((resolve) => mock.close(() => resolve()));
+  }
 });
 
 describe("webhookPayloadKind", () => {
@@ -264,6 +331,7 @@ describe("signed webhook route (end to end)", () => {
         KAPSO_WEBHOOK_SECRET: SECRET,
         KAPSO_API_KEY: "test-api-key",
         KAPSO_BASE_URL: `http://127.0.0.1:${mockPort}`,
+        VOICE_TOOL_KEY: "test-only-voice-key",
         DATABASE_URL: "",
       },
       stdio: ["ignore", "pipe", "pipe"],
@@ -391,5 +459,46 @@ describe("signed webhook route (end to end)", () => {
     const res = await webhook(metaInbound("wamid.META1", "Hello from Meta format"));
     assert.deepEqual(res, { status: 200, body: { ok: true, accepted: 1 } });
     await waitFor(async () => (await messages()).some((m) => m.text === "Hello from Meta format"), "the Meta-format message");
+  });
+
+  test("a paused clinic records inbound messages and sends only deliberate staff replies", async () => {
+    await api("POST", "/api/clinics/1/pause-automation");
+    const contact = "919999900010";
+    const now = String(Math.floor(Date.now() / 1000));
+    const sent = () => kapsoRequests.filter((r) => r.body.to === contact);
+    await webhook(kapsoInbound("wamid.PAUSED1", "BOOK", { from: contact, timestamp: now }), { event: "whatsapp.message.received" });
+    const t = await waitFor(async () => {
+      const list: Json[] = await api("GET", "/api/threads?clinic_id=1");
+      return list.find((item) => item.contact === contact);
+    }, "paused clinic receives the message");
+    const before: Json[] = await api("GET", `/api/threads/${t.id}/messages`);
+    assert.equal(before.length, 1);
+    assert.equal(before[0].direction, "in");
+    await api("POST", `/api/threads/${t.id}/reply`, { text: "Manual follow-up" });
+    await waitFor(() => sent()[0], "staff reply while paused");
+    assert.deepEqual(sent().map((r) => r.body.text.body), ["Manual follow-up"]);
+  });
+
+  test("patient erasure removes associated voice transcripts and leaves other calls", async () => {
+    const calls = [
+      { call_id: "erase-test", contact: "+919999900010" },
+      { call_id: "keep-test", contact: "+919999900011" },
+    ];
+    for (const call of calls) {
+      const response = await fetch(`${base}/api/voice/webhook`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer test-only-voice-key" },
+        body: JSON.stringify({ clinic_id: 1, duration_seconds: 30, transcript: "Fictional transcript", ...call }),
+      });
+      assert.equal(response.status, 201);
+      await response.json();
+    }
+    const threads: Json[] = await api("GET", "/api/threads?clinic_id=1");
+    const patient = threads.find((item) => item.contact === "919999900010");
+    assert.ok(patient);
+    await api("DELETE", `/api/threads/${patient.id}/patient`);
+    const result = await api("GET", "/api/voice/calls?clinic_id=1");
+    assert.equal(result.calls.some((call: Json) => call.call_id === "erase-test"), false);
+    assert.equal(result.calls.some((call: Json) => call.call_id === "keep-test"), true);
   });
 });

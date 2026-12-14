@@ -43,15 +43,15 @@ The worker then processes inbound jobs. Provider message IDs prevent a message f
 
 ## Outbound messages
 
-Each reply or reminder is a job with a unique key. Before sending, the worker marks the job as dispatching and checks:
+Each reply or reminder is a job with a unique key. Before sending, the worker checks:
 
 - takeover;
 - consent and opt-out;
 - the 24-hour window;
 - the message allowance;
-- booking status.
+- booking status and whether the clinic has paused automation.
 
-Known transient failures, including HTTP 429, are retried with backoff up to a limit. Sends with an unknown outcome are marked uncertain for staff to review, not retried automatically. Accepted is tracked separately from sent, delivered and read. Exactly-once delivery is not promised.
+The worker saves `dispatching` to PostgreSQL before contacting Kapso and checks that the send is still eligible after the save. Startup marks interrupted outbound dispatches as uncertain. HTTP 429 is retried with backoff up to a limit. A timeout, ambiguous provider response, or HTTP 5xx requires staff reconciliation in Kapso. Accepted, sent, delivered, and read are separate delivery states.
 
 Staff takeover increments the conversation's generation and cancels the bot's queued replies. Resume starts a fresh conversation state. Staff can send messages while automation is paused. If staff also reply from the WhatsApp phone app, they must take over in Jyutrix first; the app can't detect phone-app replies.
 
@@ -61,13 +61,14 @@ The receptionist is deterministic: it answers from rules and clinic-approved FAQ
 
 ## Data and operations
 
-**Patient deletion** (owner or admin) removes a contact's local conversations, messages, jobs and enquiry record, and anonymizes their appointments. Non-content audit records stay.
+**Patient deletion** (owner or admin) removes a contact’s local conversations, messages, jobs, enquiries, holds, waitlist entries, reviews, voice calls and individual recall records. Appointment and queue history is anonymized. Non-content audit records stay.
 
 **Retention** runs in the worker (`src/worker.ts`) on its first tick after startup and then once a day. For live data older than `RETENTION_DAYS` (default 90; unset, `0` or invalid means 90) it deletes:
 
 - messages (the text of conversations);
 - finished jobs (anything not pending, retrying or being sent), which carry message text in their payloads;
 - patient enquiry records whose last activity is older than the period;
+- live voice records and transcripts whose recording and call end both predate the period;
 - public sales leads not created or moved to a new stage within the period.
 
 It keeps appointments (staff-entered attendance and payments), the audit log, demo conversations, and each conversation's patient name and number; patient deletion removes those for one patient. Like patient deletion it removes rows from memory, and the next save removes them from PostgreSQL. A pass that deletes anything adds a `retention.applied` audit entry with counts only. Older reports lose message and job counts for periods beyond the retention window. Backups and data held by Kapso and Meta need separate policies.

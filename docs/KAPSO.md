@@ -19,6 +19,18 @@ Webhook verification uses the exact raw body and hex HMAC-SHA256 from `X-Webhook
 
 ## Sandbox testing (Kapso-format webhooks)
 
+### Run a local sandbox clinic
+
+Copy `.env.kapso-sandbox.example` to `.env.kapso-sandbox.local`. Set `KAPSO_SANDBOX_PHONE_NUMBER_ID` to the Phone number ID in the **Sandbox WhatsApp** row, and `KAPSO_SANDBOX_TEST_PHONE` to the phone that activates the sandbox session, with its country code. Set a private `KAPSO_WEBHOOK_SECRET` and supply the project's `KAPSO_API_KEY` for replies. The local file is ignored by Git and Docker.
+
+Run `npm run dev:kapso-sandbox`. The demo workspace is at `http://127.0.0.1:3002/app`, and the signed webhook is at `http://127.0.0.1:3003/webhooks/kapso/1`. The app assigns the sandbox ID to the fictional clinic on startup. It accepts incoming messages from the configured tester and sends only text back to that tester. Without an API key the workspace and signed receiver still run, but real replies require the key.
+
+Set `KAPSO_SANDBOX_CLINIC_PHONE` to keep a specific contact number in the fictional clinic across restarts. Use international format with a leading `+`. This is the clinic's displayed contact number. The sandbox sender is still configured through the Kapso Phone number ID.
+
+In Kapso, activate the tester under **WhatsApp → Sandbox**. Point a public HTTPS tunnel at **port 3003** and register its HTTPS URL ending in `/webhooks/kapso/1` under **Sandbox WhatsApp → Manage Webhooks** with the same signing secret. The receiver port serves only that webhook. The workspace stays on port 3002. Select the message events listed below. From the activated tester phone, send `Hi`, then check **Conversations** for one inbound message and confirm the reply reaches that phone. [Kapso Sandbox setup](https://docs.kapso.ai/docs/how-to/whatsapp/use-sandbox-for-testing)
+
+### Register a sandbox webhook on a deployed demo
+
 Kapso's sandbox lets a single test phone talk to a shared Kapso number without connecting a clinic number. Sandbox numbers support **Kapso event webhooks only**, so register with `--kind kapso`:
 
 ```bash

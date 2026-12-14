@@ -57,6 +57,8 @@ describe("incremental database saves", { skip: databaseUrl ? false : "set TEST_D
     process.env.DATABASE_URL = databaseUrl;
     process.env.APP_MODE = "demo";
     process.env.ADMIN_PASSWORD = productionTestEnv.ADMIN_PASSWORD;
+    process.env.KAPSO_API_KEY = productionTestEnv.KAPSO_API_KEY;
+    process.env.KAPSO_BASE_URL = "http://127.0.0.1:1";
     q = new Pool({ connectionString: databaseUrl, max: 2 });
     const identity = await q.query("SELECT current_database() AS name");
     assert.equal(identity.rows[0].name, "jyutrix_test");
@@ -213,6 +215,42 @@ describe("incremental database saves", { skip: databaseUrl ? false : "set TEST_D
     await persistence.persistState();
     for (const table of ["messages", "clinics", "appointments", "login_sessions"]) {
       assert.equal(await rowsTouchedSince(table, x), 0, table);
+    }
+  });
+
+  test("outbound dispatch is committed before sending and a recovered dispatch is quarantined", async (t) => {
+    const { runWorkerTick, recoverInterruptedJobs } = await import("../src/worker.js");
+    const clinic = store.db.clinics[0];
+    const thread = store.db.threads[0];
+    clinic.enabled = true;
+    clinic.number_id = "100001";
+    thread.last_inbound = store.nowSec();
+    const job: import("../src/store.js").Job = {
+      id: 75_000, clinic_id: clinic.id, thread_id: thread.id, appointment_id: null,
+      message_id: null, key: "audit-dispatch", kind: "outbound", status: "pending",
+      attempts: 0, due: store.nowSec(), error: "", payload: { actor: "staff", text: "Test" },
+      created: store.nowSec(),
+    };
+    const interrupted = { ...job, id: 75_001, key: "audit-interrupted", status: "dispatching", attempts: 1 };
+    store.db.jobs.push(job, interrupted);
+    await persistence.persistState();
+    const statusOf = async (id: number) =>
+      (await q.query("SELECT data->>'status' AS status FROM jobs WHERE id = $1", [id])).rows[0].status;
+    let stateBeforeProvider;
+    const provider = t.mock.method(globalThis, "fetch", async () => {
+      stateBeforeProvider = await statusOf(job.id);
+      return Response.json({ messages: [{ id: "wamid.TEST_DISPATCH" }] });
+    });
+    try {
+      recoverInterruptedJobs();
+      await runWorkerTick();
+      assert.equal(stateBeforeProvider, "dispatching");
+      assert.equal(provider.mock.callCount(), 1);
+      assert.equal(await statusOf(job.id), "accepted");
+      assert.equal(await statusOf(interrupted.id), "uncertain");
+    } finally {
+      store.db.jobs = store.db.jobs.filter((j) => j.id !== job.id && j.id !== interrupted.id);
+      await persistence.persistState();
     }
   });
 

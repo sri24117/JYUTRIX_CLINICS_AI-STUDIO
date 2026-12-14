@@ -32,6 +32,9 @@ export interface SignoffRecord {
   at: number;
 }
 
+export const BOOKING_MODES = ["slots", "tokens", "hybrid", "enquiries"] as const;
+export type BookingMode = typeof BOOKING_MODES[number];
+
 export interface Clinic {
   id: number;
   name: string;
@@ -63,7 +66,9 @@ export interface Clinic {
   voice_extra_rate?: number;
   voice_cost_per_min?: number;
   voice_alert_threshold_pct?: number;
-  booking_mode?: "slots" | "tokens" | "hybrid";
+  booking_mode?: BookingMode;
+  business_type?: string;
+  staff_label?: string;
   token_sessions?: TokenSessionConfig[];
   widget_enabled?: boolean;
   widget_greeting?: string;
@@ -262,7 +267,7 @@ export interface ReviewRecord {
   patient_name: string;
   contact: string;
   rating: number | null;
-  status: "requested" | "happy_link_sent" | "escalated";
+  status: "requested" | "responded" | "happy_link_sent" | "escalated";
   feedback_note: string;
   created: number;
   responded_at: number | null;

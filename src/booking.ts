@@ -527,7 +527,7 @@ export function dayTimeline(
 }
 
 export function reminderJobs(clinic: Clinic, appt: Appointment, thread: Thread | null): void {
-  if (!thread || thread.channel !== "whatsapp" || !appt.consent) return;
+  if (!clinic.enabled || !thread || thread.channel !== "whatsapp" || !appt.consent) return;
   for (const hours of limitsFor(clinic).reminder_offsets_hours) {
     const due = appt.starts - hours * 3600;
     if (due <= nowSec()) continue;
@@ -553,7 +553,7 @@ export function reminderJobs(clinic: Clinic, appt: Appointment, thread: Thread |
 
 export function cancelReminders(appt: Appointment): void {
   for (const job of db.jobs) {
-    if (job.appointment_id === appt.id && ["pending", "retry", "dispatching"].includes(job.status)) {
+    if (job.appointment_id === appt.id && ["pending", "retry"].includes(job.status)) {
       job.status = "cancelled";
     }
   }

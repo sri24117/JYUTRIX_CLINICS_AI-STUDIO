@@ -25,10 +25,11 @@ console.log(`Registering Kapso ${kind} webhook for clinic #${clinicId}: ${webhoo
 
 registerKapsoWebhook(numberId, webhookUrl, kind)
   .then((res) => {
-    console.log(`Status: ${res.status}`, JSON.stringify(res.data, null, 2));
+    console.log(`Status: ${res.status}`);
+    if (res.webhookId) console.log(`Webhook ID: ${res.webhookId}`);
     if (!res.ok) process.exit(1);
   })
-  .catch((err) => {
-    console.error("Registration failed:", err.message);
+  .catch(() => {
+    console.error("Registration failed. Verify the server credentials and Kapso connectivity.");
     process.exit(1);
   });

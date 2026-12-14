@@ -118,7 +118,10 @@
       el(
         "div",
         "jw-head-sub",
-        info ? info.doctor + " · Fee ₹" + info.fee : "Loading clinic details…",
+        !info ? "Loading details…" :
+          info.business_type && info.business_type !== "healthcare"
+            ? (info.address || "Questions and callbacks")
+            : info.doctor + " · Fee ₹" + info.fee,
       ),
     );
     var closeBtn = el("button", "jw-close", "✕");
@@ -308,7 +311,9 @@
     var footer = el("div", "jw-footer");
     var waHref = safeWhatsAppUrl(info.whatsapp_url);
     if (waHref) {
-      var waLink = el("a", "jw-wa", "Book on WhatsApp →");
+      var handoffLabel = info.booking_mode === "enquiries" ? "Chat on WhatsApp" :
+        info.booking_mode === "tokens" ? "Join the queue on WhatsApp" : "Book on WhatsApp";
+      var waLink = el("a", "jw-wa", handoffLabel + " →");
       waLink.href = waHref;
       waLink.target = "_blank";
       waLink.rel = "noopener noreferrer";

@@ -77,6 +77,31 @@ function submit(form) {
   click("#refresh");
   await waitFor(() => $("#appointment-rows tr"), "appointments");
   assert($("#appointment-rows").textContent.includes("Demo patient"));
+  click('nav [data-view="queue"]');
+  await waitFor(() => $("#queue-session-morning"), "morning queue");
+  const morning = 'section[aria-labelledby="queue-session-morning"]';
+  const queueDay = "2024-06-15";
+  $("#queue-date").value = queueDay;
+  $("#queue-date").dispatchEvent(new w.Event("change", { bubbles: true }));
+  await waitFor(() => $('[data-action="queue-today"]'), "selected queue date");
+  click('[data-action="set-booking-mode"][data-mode="hybrid"]');
+  await waitFor(() => $('[data-mode="hybrid"][aria-pressed="true"]'), "selected booking mode");
+  assert.equal($("#queue-date").value, queueDay);
+  assert($(`${morning} [data-action="queue-next"]`).disabled);
+  click(`${morning} [data-action="issue-token"]`);
+  $("#issue-token-form [name=patient_name]").value = "Queue test patient";
+  submit("#issue-token-form");
+  await waitFor(() => $(`${morning} .queue-service-next`)?.textContent.includes("Queue test patient"), "waiting patient shown next");
+  click(`${morning} [data-action="queue-next"]`);
+  await waitFor(() => $(`${morning} [data-queue-status="serving"]`), "patient called");
+  assert.equal($(`${morning} [data-action="queue-next"]`).textContent, "Finish visit");
+  click(`${morning} [data-action="queue-next"]`);
+  await waitFor(() => $(`${morning} [data-queue-status="completed"]`), "visit completed");
+  click('[data-action="set-booking-mode"][data-mode="slots"]');
+  await waitFor(() => $('[data-mode="slots"][aria-pressed="true"]'), "restore booking mode");
+  click('[data-action="queue-today"]');
+  await waitFor(() => $("#queue-date").value !== queueDay && $(`${morning} .queue-empty`), "return to today's empty queue");
+
   click("nav [data-view=settings]");
   assert($("#settings-form"));
   await waitFor(
@@ -164,9 +189,29 @@ function submit(form) {
   assert($("#content").textContent.includes("Every message, accounted for"));
   click("#logout");
   await waitFor(() => !$("#login").hidden, "logout");
+  click("#tab-register");
+  $("#register-form [name=email]").value = "workspace-owner@example.test";
+  $("#register-form [name=password]").value = "workspace-test-password-123";
+  submit("#register-form");
+  await waitFor(() => $("#onboarding-workspace-form"), "workspace onboarding");
+  const setupForm = $("#onboarding-workspace-form");
+  assert(setupForm.querySelector('[data-workspace-fields="appointments"]').hidden);
+  setupForm.elements.business_type.value = "beauty";
+  setupForm.elements.business_type.dispatchEvent(new w.Event("change", { bubbles: true }));
+  assert.equal(setupForm.elements.booking_mode.value, "hybrid");
+  assert(!setupForm.querySelector('[data-workspace-fields="appointments"]').hidden);
+  assert(!setupForm.querySelector('[data-workspace-fields="tokens"]').hidden);
+  setupForm.elements.business_type.value = "custom";
+  setupForm.elements.business_type.dispatchEvent(new w.Event("change", { bubbles: true }));
+  assert(setupForm.querySelector('[data-workspace-fields="tokens"]').hidden);
+  setupForm.elements.name.value = "Fictional Follow-up Team";
+  setupForm.elements.phone.value = "+919999000033";
+  submit("#onboarding-workspace-form");
+  await waitFor(() => $("#setup-body")?.textContent.includes("required steps done"), "new workspace go-live checklist");
+  assert($("#clinic-select").textContent.includes("Fictional Follow-up Team"));
   assert.equal(errors.length, 0, errors.join("; "));
   console.log(
-    "DOM smoke checks passed: login, overview, confirmed booking, settings, widget consent, XSS escaping, inbox takeover, staff reply, delivery view and logout.",
+    "DOM smoke checks passed: login, booking, token queue, settings, widget consent, inbox, delivery, logout and adaptive onboarding.",
   );
   console.log("HTTP requests:", apiCalls.length);
   dom.window.close();

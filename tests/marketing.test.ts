@@ -152,7 +152,26 @@ test("footer links the legal pages and contact", async () => {
     const { html } = await page(url);
     assert.ok(html.includes('href="/privacy"'), `${url} missing privacy link`);
     assert.ok(html.includes('href="/terms"'), `${url} missing terms link`);
-    assert.ok(html.includes('href="https://wa.me/'), `${url} missing WhatsApp link`);
+    assert.ok(html.includes('href="/#request"'), `${url} missing contact link`);
+    assert.doesNotMatch(html, /TODO\(company\)|910000000000/);
+  }
+});
+
+test("public notices display the configured operator, contact and actual retention period", async () => {
+  const configured = await startServer({
+    PUBLIC_OPERATOR_NAME: "A & B Clinics",
+    PUBLIC_SUPPORT_EMAIL: "privacy@example.test",
+    PUBLIC_SALES_WHATSAPP: "+919998887777",
+    RETENTION_DAYS: "45",
+  });
+  try {
+    const privacy = await (await fetch(`${configured.base}/privacy`)).text();
+    assert.match(privacy, /A &amp; B Clinics/);
+    assert.match(privacy, /mailto:privacy@example.test/);
+    assert.match(privacy, /https:\/\/wa\.me\/919998887777/);
+    assert.match(privacy, /deleted automatically 45 days/);
+  } finally {
+    await configured.stop();
   }
 });
 

@@ -1,4 +1,4 @@
-import { Job, db, nowSec } from "./store.js";
+import { Clinic, Job, Thread, db, nowSec } from "./store.js";
 import { readable } from "./booking.js";
 import { inbound, offerWaitlistForSlot, queueReply } from "./receptionist.js";
 import {
@@ -14,6 +14,76 @@ const SERVICE_WINDOW_SECONDS = 24 * 3600;
 
 let running = false;
 let workerTimer: NodeJS.Timeout | null = null;
+let savePending = false;
+
+function isAutomaticSend(job: Job): boolean {
+  return job.kind === "reminder" ||
+    (job.kind === "outbound" && job.payload.actor !== "staff" && !job.payload.allow_opted_out);
+}
+
+function cancelSend(job: Job, reason: string): void {
+  job.status = "cancelled";
+  job.error = reason;
+  const message = db.messages.find((m) => m.id === job.message_id);
+  if (message) message.status = "cancelled";
+}
+
+export function cancelPausedSends(clinicId: number): void {
+  for (const job of db.jobs) {
+    if (job.clinic_id === clinicId && ["pending", "retry"].includes(job.status) && isAutomaticSend(job)) {
+      cancelSend(job, "Clinic automation paused");
+    }
+  }
+}
+
+export function recoverInterruptedJobs(): void {
+  for (const job of db.jobs) {
+    if (job.status !== "dispatching") continue;
+    if (job.kind === "inbound") {
+      job.status = "retry";
+      continue;
+    }
+    const thread = db.threads.find((t) => t.id === job.thread_id);
+    applySendResult(job, thread, { outcome: "uncertain", error: "Worker restarted during dispatch. Check Kapso before sending again." });
+  }
+}
+
+/** Commit the intent before contacting Kapso. A crash after this save requires reconciliation. */
+async function dispatch(
+  job: Job,
+  clinic: Clinic,
+  thread: Thread,
+  send: () => ReturnType<typeof sendTextMessage>,
+  stillEligible: () => boolean,
+): Promise<void> {
+  const previousStatus = job.status;
+  job.status = "dispatching";
+  job.attempts += 1;
+  try {
+    await persistState();
+  } catch (error) {
+    if (job.status === "dispatching") {
+      job.status = previousStatus;
+      job.attempts -= 1;
+    }
+    throw error;
+  }
+
+  // Staff actions may run while the database save is in progress.
+  if (job.status !== "dispatching" || !db.jobs.includes(job)) return;
+  if ((thread.opted_out && !job.payload.allow_opted_out) ||
+      (isAutomaticSend(job) && (!clinic.enabled || Boolean(clinic.pilot_end && clinic.pilot_end <= nowSec()))) ||
+      !stillEligible()) {
+    cancelSend(job, "Send conditions changed before dispatch");
+    return;
+  }
+
+  const result = await send().catch(() => ({
+    outcome: "uncertain" as const,
+    error: "Unexpected send failure. Check Kapso before sending again.",
+  }));
+  if (db.jobs.includes(job)) applySendResult(job, thread, result);
+}
 
 function expireWaitlistOffers(): boolean {
   let changed = false;
@@ -89,12 +159,11 @@ async function processJob(job: Job): Promise<void> {
     return;
   }
   if (thread.opted_out && !job.payload?.allow_opted_out) {
-    job.status = "cancelled";
-    job.error = "Patient opted out";
-    if (job.message_id) {
-      const m = db.messages.find((x) => x.id === job.message_id);
-      if (m) m.status = "cancelled";
-    }
+    cancelSend(job, "Patient opted out");
+    return;
+  }
+  if (isAutomaticSend(job) && (!clinic.enabled || Boolean(clinic.pilot_end && clinic.pilot_end <= now))) {
+    cancelSend(job, "Clinic automation paused or plan expired");
     return;
   }
 
@@ -108,12 +177,10 @@ async function processJob(job: Job): Promise<void> {
 
   if (job.kind === "outbound") {
     const p = job.payload || {};
-    if (p.actor === "bot" && (thread.mode === "human" || Number(p.generation || 0) !== thread.generation)) {
-      job.status = "cancelled";
-      if (job.message_id) {
-        const m = db.messages.find((x) => x.id === job.message_id);
-        if (m) m.status = "cancelled";
-      }
+    const botCanReply = () =>
+      p.actor !== "bot" || (thread.mode !== "human" && Number(p.generation || 0) === thread.generation);
+    if (!botCanReply()) {
+      cancelSend(job, "Staff took over the conversation");
       return;
     }
     if (thread.last_inbound < now - SERVICE_WINDOW_SECONDS) {
@@ -127,10 +194,10 @@ async function processJob(job: Job): Promise<void> {
       return;
     }
 
-    job.status = "dispatching";
-    job.attempts += 1;
-    const result = await sendTextMessage(clinic.number_id || "", thread.contact, String(p.text || ""));
-    applySendResult(job, thread, result);
+    await dispatch(job, clinic, thread,
+      () => sendTextMessage(clinic.number_id || "", thread.contact, String(p.text || "")),
+      () => botCanReply() && thread.last_inbound >= nowSec() - SERVICE_WINDOW_SECONDS,
+    );
     return;
   }
 
@@ -153,8 +220,7 @@ async function processJob(job: Job): Promise<void> {
       return;
     }
 
-    job.status = "dispatching";
-    job.attempts += 1;
+    const starts = appt.starts;
     const useButtons = Boolean(clinic.reminder_buttons_approved);
     const buttonPayloads: [string, string, string] | undefined = useButtons
       ? [
@@ -164,19 +230,22 @@ async function processJob(job: Job): Promise<void> {
         ]
       : undefined;
 
-    const result = await sendReminderTemplate(
-      clinic.number_id || "",
-      thread.contact,
-      [appt.name, clinic.name, readable(clinic, appt.starts), `#${appt.id}`],
-      { useButtons, buttonPayloads },
+    await dispatch(job, clinic, thread,
+      () => sendReminderTemplate(
+        clinic.number_id || "",
+        thread.contact,
+        [appt.name, clinic.name, readable(clinic, starts), `#${appt.id}`],
+        { useButtons, buttonPayloads },
+      ),
+      () => appt.status === "confirmed" && appt.consent && thread.consent && appt.starts === starts &&
+        starts > nowSec() && clinic.template_approved && Boolean(clinic.reminder_buttons_approved) === useButtons,
     );
-    applySendResult(job, thread, result);
   }
 }
 
 function applySendResult(
   job: Job,
-  thread: { attention: string },
+  thread: Thread | undefined,
   result: { outcome: "accepted" | "retry" | "failed" | "uncertain"; providerId?: string; error?: string },
 ): void {
   const msg = job.message_id ? db.messages.find((m) => m.id === job.message_id) : null;
@@ -199,19 +268,19 @@ function applySendResult(
   if (result.outcome === "uncertain") {
     job.status = "uncertain";
     job.error = result.error || "Uncertain send outcome; review Kapso logs before retrying";
-    thread.attention = job.error;
+    if (thread) thread.attention = job.error;
     if (msg) msg.status = "uncertain";
     return;
   }
   job.status = "failed";
   job.error = result.error || "Message delivery failed";
-  thread.attention = job.error;
+  if (thread) thread.attention = job.error;
   if (msg) msg.status = "failed";
 }
 
 // ---------------------------------------------------------------------------------------------
 // Retention. Once a day, delete live patient content that has been kept longer than RETENTION_DAYS
-// (default 90): message text, finished job payloads, enquiry records and public sales leads with no
+// (default 90): message text, finished job payloads, voice calls, enquiry records and sales leads with no
 // activity in the period. Like patient deletion, removing a row from memory removes it from
 // PostgreSQL at the next save. Appointments (staff-entered attendance and payments), the audit log
 // and demo conversations are kept.
@@ -240,6 +309,7 @@ export function applyRetention(now: number): boolean {
     jobs: db.jobs.length,
     enquiries: db.enquiries.length,
     leads: db.leads.length,
+    voiceCalls: db.voice_calls.length,
   };
   db.messages = db.messages.filter((m) => isDemo(m.thread_id) || m.created >= cutoff);
   db.jobs = db.jobs.filter(
@@ -250,19 +320,21 @@ export function applyRetention(now: number): boolean {
   );
   db.enquiries = db.enquiries.filter((e) => isDemo(e.thread_id) || e.last_activity >= cutoff);
   db.leads = db.leads.filter((l) => Math.max(l.created, l.updated || 0) >= cutoff);
+  db.voice_calls = db.voice_calls.filter((call) => call.provider === "demo" || Math.max(call.ended_at, call.created) >= cutoff);
 
   const removed = {
     messages: before.messages - db.messages.length,
     jobs: before.jobs - db.jobs.length,
     enquiries: before.enquiries - db.enquiries.length,
     leads: before.leads - db.leads.length,
+    voiceCalls: before.voiceCalls - db.voice_calls.length,
   };
   if (Object.values(removed).every((n) => n === 0)) return false;
   // Counts only: the audit log must not keep the content that was just deleted.
   db.audit(
     "system",
     "retention.applied",
-    `days=${days} messages=${removed.messages} jobs=${removed.jobs} enquiries=${removed.enquiries} leads=${removed.leads}`,
+    `days=${days} messages=${removed.messages} jobs=${removed.jobs} enquiries=${removed.enquiries} leads=${removed.leads} voice_calls=${removed.voiceCalls}`,
   );
   return true;
 }
@@ -279,9 +351,9 @@ export async function runWorkerTick(): Promise<void> {
   if (running) return;
   running = true;
   try {
-    db.workerHeartbeat = nowSec();
     let changed = expireWaitlistOffers();
     if (runRetentionIfDue(nowSec())) changed = true;
+    if (changed) savePending = true;
 
     const now = nowSec();
     const dueJobs = db.jobs
@@ -290,13 +362,16 @@ export async function runWorkerTick(): Promise<void> {
       .slice(0, 25);
 
     for (const job of dueJobs) {
+      if (!["pending", "retry"].includes(job.status) || !db.jobs.includes(job)) continue;
+      savePending = true;
       await processJob(job);
-      changed = true;
     }
 
-    if (changed) {
+    if (savePending) {
       await persistState();
+      savePending = false;
     }
+    db.workerHeartbeat = nowSec();
   } catch (err) {
     console.error("[Jyutrix Worker] Tick error:", err);
   } finally {

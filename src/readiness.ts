@@ -87,14 +87,18 @@ export function computeReadiness(clinic: Clinic, nowInput?: number) {
   ).length;
   const signoffs = clinic.onboarding?.signoffs || {};
   const prod = APP_MODE === "production";
+  const enquiryOnly = clinic.booking_mode === "enquiries";
+  const tokenOnly = clinic.booking_mode === "tokens";
+  const appointmentWorkflow = !enquiryOnly && !tokenOnly;
+  const business = clinic.business_type && clinic.business_type !== "healthcare";
 
   const items = [
     makeItem(
       "profile",
       "setup",
-      "Clinic profile completed",
-      "Name, phone, address and time zone are what patients are told.",
-      Boolean(clinic.name && clinic.phone && clinic.address && clinic.timezone),
+      business ? "Business profile completed" : "Clinic profile completed",
+      business ? "Customers see your name, contact details and opening hours." : "Name, phone, address and time zone are what patients are told.",
+      Boolean(clinic.name && clinic.phone && (business || clinic.address) && clinic.timezone),
       { view: "settings" },
     ),
     makeItem(
@@ -108,10 +112,10 @@ export function computeReadiness(clinic: Clinic, nowInput?: number) {
     makeItem(
       "doctors_services",
       "setup",
-      "Doctor and services added",
-      "At least one active doctor and one active service, with hours.",
+      business ? "Team and services added" : "Doctor and services added",
+      business ? "Add at least one person or team and one bookable service." : "At least one active doctor and one active service, with hours.",
       doctors.some((d) => d.active) && services.some((s) => s.active),
-      { view: "settings" },
+      { view: "settings", required: appointmentWorkflow },
     ),
     makeItem(
       "faqs",
@@ -151,7 +155,7 @@ export function computeReadiness(clinic: Clinic, nowInput?: number) {
       "Reminder template approved",
       "Approve the reminder template in Kapso/Meta, then tick it in Clinic settings.",
       clinic.template_approved,
-      { view: "settings" },
+      { view: "settings", required: appointmentWorkflow },
     ),
     makeItem(
       "template_buttons",
@@ -177,6 +181,11 @@ export function computeReadiness(clinic: Clinic, nowInput?: number) {
       { view: "inbox" },
     ),
   ];
+  if (!appointmentWorkflow) {
+    for (const key of ["doctors_services", "template", "template_buttons"]) {
+      items.splice(items.findIndex((item) => item.key === key), 1);
+    }
+  }
 
   if (!prod) {
     items.push(
@@ -184,14 +193,29 @@ export function computeReadiness(clinic: Clinic, nowInput?: number) {
         "demo_test",
         "test",
         "Demo conversation completed",
-        "In Try the demo, send BOOK, pick a slot, then reply YES. Demo chats are switched off in production.",
-        db.appointments.some((a) => a.clinic_id === cid && a.source === "demo"),
+        enquiryOnly ? "In Try the demo, test an approved answer or send STAFF to request follow-up." :
+          tokenOnly ? "In Try the demo, send TOKEN and select a queue session." :
+          "In Try the demo, send BOOK, pick a slot, then reply YES. Demo chats are switched off in production.",
+        enquiryOnly ? db.threads.some((t) => t.clinic_id === cid && t.channel === "demo") :
+          tokenOnly ? db.queue_tokens.some((t) => t.clinic_id === cid && t.source === "demo") :
+          db.appointments.some((a) => a.clinic_id === cid && a.source === "demo"),
         { view: "demo" },
+      ),
+    );
+  } else {
+    items.push(
+      makeItem(
+        "outbound_delivered",
+        "test",
+        "WhatsApp confirmed delivery of a reply",
+        "Send a reply to the staff test phone and confirm that Delivery shows Delivered or Read.",
+        db.jobs.some((j) => j.clinic_id === cid && j.kind === "outbound" && ["delivered", "read"].includes(j.status)),
+        { view: "delivery" },
       ),
     );
   }
 
-  items.push(
+  if (appointmentWorkflow) items.push(
     makeItem(
       "live_booking",
       "test",

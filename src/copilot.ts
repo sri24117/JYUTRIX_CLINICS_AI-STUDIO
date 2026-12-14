@@ -64,7 +64,7 @@ export function answerCopilotQuestion(clinic: Clinic, rawQuestion: string): Copi
       intent: "review_summary",
       period: "All retained visits",
       answer: list.length
-        ? `${list.length} post-visit feedback request(s) sent. Average rating: ${avg !== null ? `${avg}/5` : "no replies yet"} across ${rated.length} response(s). ${happy} happy patient(s) received your Google Review link and ${escalated} low-rating complaint(s) were caught privately.`
+        ? `${list.length} post-visit feedback request(s) recorded. Average rating: ${avg !== null ? `${avg}/5` : "no replies yet"} across ${rated.length} response(s). ${escalated} low rating(s) were sent to reception for private follow-up.`
         : "No post-visit review requests have been sent yet. Mark an appointment Completed to trigger automatic feedback collection.",
       metrics: {
         total: list.length,

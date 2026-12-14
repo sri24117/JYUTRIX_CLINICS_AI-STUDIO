@@ -1,5 +1,7 @@
 import "dotenv/config";
 import crypto from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import express, { NextFunction, Request, Response } from "express";
@@ -73,7 +75,7 @@ import { RECALL_TEMPLATES, findRecallCandidates, launchRecallCampaign } from "./
 import { advanceQueueSession, getQueueBoard, getTokenSessions, issueQueueToken } from "./src/queue.js";
 import { clearSignoff, computeReadiness, enableAutomation, setSignoff } from "./src/readiness.js";
 import { exportPerformanceCsv, performanceReport, resolvePeriod } from "./src/reports.js";
-import { normalizeKapsoPayload, normalizeMetaPayload, verifyKapsoSignature, webhookPayloadKind } from "./src/kapso.js";
+import { kapsoSandbox, normalizeKapsoPayload, normalizeMetaPayload, verifyKapsoSignature, webhookPayloadKind } from "./src/kapso.js";
 import {
   CLERK_PUBLISHABLE_KEY,
   clerkFrontendOrigin,
@@ -88,7 +90,8 @@ import {
   isPostgresConfigured,
   persistState,
 } from "./src/persistence.js";
-import { runWorkerTick, startWorker } from "./src/worker.js";
+import { cancelPausedSends, recoverInterruptedJobs, retentionDays, runWorkerTick, startWorker } from "./src/worker.js";
+import { BUSINESS_TYPES, WORKFLOWS, bookingMode, readWorkspaceSetup } from "./src/onboarding.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FRONTEND_DIR = path.resolve(__dirname, "frontend");
@@ -128,6 +131,7 @@ function trustProxyHops(): number {
 const app = express();
 app.set("trust proxy", trustProxyHops());
 app.use((req, res, next) => {
+  if (APP_MODE === "production") res.setHeader("Strict-Transport-Security", "max-age=31536000");
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "same-origin");
   res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
@@ -383,6 +387,8 @@ function clinicDict(c: Clinic) {
     monthly_limit: c.monthly_limit,
     pilot_end: c.pilot_end,
     staff_phones: c.staff_phones || [],
+    business_type: c.business_type || null,
+    staff_label: c.staff_label || "Doctor",
     vertical: c.vertical || "dental",
     google_review_url: c.google_review_url || null,
     review_requests_enabled: c.review_requests_enabled !== false,
@@ -438,9 +444,38 @@ function wrap(fn: (req: Request, res: Response) => unknown | Promise<unknown>, m
 }
 
 // Static frontend & pages
-app.get("/", (_req, res) => {
-  res.sendFile(path.join(FRONTEND_DIR, "marketing.html"));
-});
+function escapePublicText(value: string): string {
+  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+}
+
+const operatorName = escapePublicText(process.env.PUBLIC_OPERATOR_NAME?.trim() || "Jyutrix");
+const operatorAddress = escapePublicText(process.env.PUBLIC_OPERATOR_ADDRESS?.trim() || "");
+const hostingLocation = escapePublicText(process.env.PUBLIC_HOSTING_LOCATION?.trim() || "");
+const supportEmail = process.env.PUBLIC_SUPPORT_EMAIL?.trim() || "";
+const salesNumber = process.env.PUBLIC_SALES_WHATSAPP?.trim().replace(/^\+/, "") || "";
+const contactLinks: string[] = [];
+if (/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(supportEmail)) {
+  contactLinks.push(`<a href="mailto:${encodeURI(supportEmail)}">${escapePublicText(supportEmail)}</a>`);
+}
+if (/^[1-9]\d{7,14}$/.test(salesNumber)) {
+  contactLinks.push(`<a href="https://wa.me/${salesNumber}">WhatsApp</a>`);
+}
+const publicText: Record<string, string> = {
+  OPERATOR: [operatorName, operatorAddress].filter(Boolean).join(", "),
+  HOSTING: hostingLocation ? ` Hosting location: ${hostingLocation}.` : "",
+  CONTACT: contactLinks.join(" · ") || '<a href="/#request">Contact Jyutrix</a>',
+  SALES_WHATSAPP: /^[1-9]\d{7,14}$/.test(salesNumber)
+    ? `<p class="request-alt"><a class="button button-light" href="https://wa.me/${salesNumber}">Ask about Jyutrix on WhatsApp</a></p>`
+    : "",
+  RETENTION_DAYS: String(retentionDays()),
+};
+
+for (const [route, file] of [["/", "marketing.html"], ["/privacy", "privacy.html"], ["/terms", "terms.html"]]) {
+  app.get(route, wrap(async (_req, res) => {
+    const template = await readFile(path.join(FRONTEND_DIR, file), "utf8");
+    res.type("html").send(template.replace(/<!--PUBLIC:([A-Z_]+)-->/g, (_match, name) => publicText[name] ?? ""));
+  }));
+}
 
 // Search engines: allow the public pages, keep the clinic app and API out of results.
 app.get("/robots.txt", (_req, res) => {
@@ -463,14 +498,6 @@ app.get("/favicon.svg", (_req, res) => {
 
 app.get("/favicon.ico", (_req, res) => {
   res.redirect(301, "/favicon.svg");
-});
-
-app.get("/privacy", (_req, res) => {
-  res.sendFile(path.join(FRONTEND_DIR, "privacy.html"));
-});
-
-app.get("/terms", (_req, res) => {
-  res.sendFile(path.join(FRONTEND_DIR, "terms.html"));
 });
 
 app.get(["/app", "/app/"], (_req, res) => {
@@ -733,37 +760,50 @@ app.post(
   }),
 );
 
-// Self-serve clinic onboarding for newly signed-up owners (Clerk or local)
+app.get("/api/onboarding/options", requireAuth, (_req, res) => {
+  res.json({
+    business_types: BUSINESS_TYPES,
+    workflows: WORKFLOWS,
+    specialties: VERTICAL_PRESETS.map(({ id, label }) => ({ id, label })),
+  });
+});
+
+// The existing path also serves the adaptive workspace setup.
 app.post(
   "/api/onboarding/clinic",
   requireAuth,
   wrap(async (req, res) => {
     const user = db.users.find((u) => u.id === req.principal!.id);
     if (!user) throw new HttpError(401, "Account not found");
+    ownerOrAdmin(req.principal!);
     if (user.role !== "admin" && user.clinic_id !== null) {
       throw new HttpError(409, "Your account is already linked to a clinic");
     }
     const b = req.body || {};
-    const name = String(b.name || "").trim();
-    const doctor = String(b.doctor || "").trim();
-    const phone = String(b.phone || "").trim();
-    const address = String(b.address || "").trim();
-    if (name.length < 2 || doctor.length < 2 || !phone || address.length < 4) {
+    const workspace = b.business_type === undefined ? null : readWorkspaceSetup(b);
+    const name = workspace?.name ?? String(b.name || "").trim();
+    const doctor = workspace?.doctor ?? String(b.doctor || "").trim();
+    const phone = workspace?.phone ?? String(b.phone || "").trim();
+    const address = workspace?.address ?? String(b.address || "").trim();
+    if (!workspace && (name.length < 2 || doctor.length < 2 || !phone || address.length < 4)) {
       throw new HttpError(422, "Clinic name, primary doctor, phone, and address are required");
     }
 
-    const sched = defaultSchedule();
-    if (b.open) sched.open = String(b.open);
-    if (b.close) sched.close = String(b.close);
-    if (b.duration) sched.duration = Math.max(5, Math.min(120, Number(b.duration)));
-
-    const verticalId = String(b.vertical || "dental").trim();
+    const sched = workspace?.schedule ?? defaultSchedule();
+    if (!workspace) {
+      if (b.open) sched.open = String(b.open);
+      if (b.close) sched.close = String(b.close);
+      if (b.duration) sched.duration = Math.max(5, Math.min(120, Number(b.duration)));
+    }
+    const verticalId = workspace
+      ? (workspace.type.id === "healthcare" ? String(b.vertical || "").trim() : "")
+      : String(b.vertical || "dental").trim();
     const matchedPreset = VERTICAL_PRESETS.find((p) => p.id === verticalId) || null;
-    const services = Array.isArray(b.services) && b.services.length
+    const services = workspace?.services.length ? workspace.services : Array.isArray(b.services) && b.services.length && !workspace
       ? b.services.map((s: any) => String(s).trim()).filter(Boolean)
       : matchedPreset
         ? matchedPreset.services.map((s) => s.name)
-        : ["General consultation"];
+        : workspace ? (workspace.mode === "slots" || workspace.mode === "hybrid" ? ["Appointment"] : []) : ["General consultation"];
 
     const clinic: Clinic = {
       id: db.nextId("clinics"),
@@ -771,11 +811,11 @@ app.post(
       doctor,
       phone,
       address,
-      timezone: String(b.timezone || "Asia/Kolkata"),
-      fee: Math.max(0, Number(b.fee ?? matchedPreset?.default_fee ?? 500)),
+      timezone: workspace?.timezone ?? String(b.timezone || "Asia/Kolkata"),
+      fee: workspace?.fee ?? Math.max(0, Number(b.fee ?? matchedPreset?.default_fee ?? 500)),
       schedule: sched,
       services,
-      faqs: [
+      faqs: workspace?.faqs ?? [
         {
           question: "Do you accept UPI or card payments?",
           answer: "Yes, UPI and card payments are accepted at reception.",
@@ -795,17 +835,24 @@ app.post(
       staff_phones: Array.isArray(b.staff_phones)
         ? b.staff_phones.map((p: any) => String(p).trim()).filter(Boolean)
         : [],
-      vertical: matchedPreset ? matchedPreset.id : "dental",
+      vertical: matchedPreset?.id ?? (workspace ? "custom" : "dental"),
+      business_type: workspace?.type.id,
+      staff_label: workspace?.staffLabel,
       google_review_url: sanitizeReviewUrl(b.google_review_url),
       review_requests_enabled: b.review_requests_enabled !== false,
-      booking_mode: ["slots", "tokens", "hybrid"].includes(String(b.booking_mode))
-        ? (String(b.booking_mode) as Clinic["booking_mode"])
-        : "hybrid",
-      token_sessions: defaultTokenSessions(),
+      booking_mode: workspace?.mode ?? bookingMode(b.booking_mode) ?? "hybrid",
+      token_sessions: workspace?.tokenSessions ?? defaultTokenSessions(),
       widget_enabled: true,
-      widget_greeting: `Hi! Welcome to ${name}. Ask about fees, timings, or services—or book on WhatsApp.`,
+      widget_greeting: workspace
+        ? `Hi! Welcome to ${name}. Ask about hours, services or how to reach our team.`
+        : `Hi! Welcome to ${name}. Ask about fees, timings, or services—or book on WhatsApp.`,
     };
     db.clinics.push(clinic);
+    if (workspace?.services.length) {
+      for (const name of workspace.services) {
+        db.services.push({ id: db.nextId("services"), clinic_id: clinic.id, name, duration: sched.duration, fee: clinic.fee, active: true });
+      }
+    }
     ensureCatalog(clinic);
     if (matchedPreset) {
       applyPresetToClinic(clinic, matchedPreset.id, false);
@@ -869,9 +916,7 @@ app.post(
       vertical: String(b.vertical || "dental").trim() || "dental",
       google_review_url: sanitizeReviewUrl(b.google_review_url),
       review_requests_enabled: b.review_requests_enabled !== false,
-      booking_mode: ["slots", "tokens", "hybrid"].includes(String(b.booking_mode))
-        ? (String(b.booking_mode) as Clinic["booking_mode"])
-        : "hybrid",
+      booking_mode: bookingMode(b.booking_mode) ?? "hybrid",
       token_sessions: defaultTokenSessions(),
       widget_enabled: b.widget_enabled !== false,
       widget_greeting: String(b.widget_greeting || "").trim().slice(0, 300),
@@ -926,6 +971,9 @@ app.put(
     if (b.vertical !== undefined) {
       clinic.vertical = String(b.vertical || "dental").trim().slice(0, 40) || "dental";
     }
+    if (clinic.business_type && typeof b.staff_label === "string" && b.staff_label.trim()) {
+      clinic.staff_label = b.staff_label.trim().slice(0, 40);
+    }
     if (b.google_review_url !== undefined) {
       clinic.google_review_url = sanitizeReviewUrl(b.google_review_url);
     }
@@ -938,9 +986,8 @@ app.put(
     if (b.widget_greeting !== undefined) {
       clinic.widget_greeting = String(b.widget_greeting || "").trim().slice(0, 300);
     }
-    if (b.booking_mode !== undefined && ["slots", "tokens", "hybrid"].includes(String(b.booking_mode))) {
-      clinic.booking_mode = String(b.booking_mode) as Clinic["booking_mode"];
-    }
+    const requestedMode = bookingMode(b.booking_mode);
+    if (requestedMode) clinic.booking_mode = requestedMode;
     if (!b.enabled) clinic.enabled = false;
     clinic.template_approved = Boolean(b.template_approved);
     clinic.reminder_buttons_approved = Boolean(b.reminder_buttons_approved);
@@ -974,11 +1021,7 @@ app.put(
       }
     }
 
-    if (!clinic.enabled) {
-      for (const thread of db.threads.filter((t) => t.clinic_id === clinicId && t.mode === "bot")) {
-        takeover(thread, "Clinic automation disabled", req.principal!.username);
-      }
-    }
+    if (!clinic.enabled) pauseClinicAutomation(clinic, req.principal!.username);
     db.audit(req.principal!.username, "clinic.updated", clinic.id, clinic.id);
     await persistState();
     res.json(clinicDict(clinic));
@@ -1607,8 +1650,17 @@ app.delete(
     ownerOrAdmin(req.principal!);
     const cid = t.clinic_id;
     const contact = t.contact;
-    const tids = new Set(db.threads.filter((x) => x.clinic_id === cid && x.contact === contact).map((x) => x.id));
-    for (const a of db.appointments.filter((x) => x.clinic_id === cid && x.contact === contact)) {
+    const phone = /^[+\d\s().-]+$/.test(contact) ? contact.replace(/\D/g, "") : "";
+    const sameContact = (value: unknown) => typeof value === "string" &&
+      (value === contact || (phone && /^[+\d\s().-]+$/.test(value) && phone === value.replace(/\D/g, "")));
+    const tids = new Set(db.threads.filter((x) => x.clinic_id === cid && sameContact(x.contact)).map((x) => x.id));
+    const forPatient = (x: { clinic_id: number; contact: string; thread_id?: number | null }) =>
+      x.clinic_id === cid && (sameContact(x.contact) || (x.thread_id != null && tids.has(x.thread_id)));
+    const appointments = db.appointments.filter(forPatient);
+    const appointmentIds = new Set(appointments.map((a) => a.id));
+    const enquiries = db.enquiries.filter(forPatient);
+    const enquiryIds = new Set(enquiries.map((e) => e.id));
+    for (const a of appointments) {
       cancelReminders(a);
       a.name = "Deleted patient";
       a.contact = "deleted";
@@ -1616,9 +1668,24 @@ app.delete(
       a.consent = false;
     }
     db.jobs = db.jobs.filter(
-      (j) => !(j.clinic_id === cid && ((j.thread_id && tids.has(j.thread_id)) || j.payload?.contact === contact)),
+      (j) => !(j.clinic_id === cid && ((j.thread_id != null && tids.has(j.thread_id)) ||
+        (j.appointment_id != null && appointmentIds.has(j.appointment_id)) || sameContact(j.payload?.contact))),
     );
-    db.enquiries = db.enquiries.filter((e) => !(e.clinic_id === cid && e.contact === contact));
+    db.enquiries = db.enquiries.filter((e) => !enquiryIds.has(e.id));
+    db.holds = db.holds.filter((h) => !tids.has(h.thread_id));
+    db.waitlist = db.waitlist.filter((entry) => !forPatient(entry));
+    db.reviews = db.reviews.filter((r) => !forPatient(r) && !(r.clinic_id === cid && appointmentIds.has(r.appointment_id)));
+    db.voice_calls = db.voice_calls.filter((call) => !forPatient(call) &&
+      !(call.clinic_id === cid && call.enquiry_id != null && enquiryIds.has(call.enquiry_id)));
+    db.recall_dispatches = db.recall_dispatches.filter((r) => !forPatient(r) &&
+      !(r.clinic_id === cid && r.appointment_id != null && appointmentIds.has(r.appointment_id)));
+    for (const token of db.queue_tokens.filter(forPatient)) {
+      token.patient_name = "Deleted patient";
+      token.contact = "";
+      token.notes = "";
+      token.thread_id = null;
+      if (["waiting", "serving"].includes(token.status)) token.status = "cancelled";
+    }
     db.messages = db.messages.filter((m) => !tids.has(m.thread_id));
     db.threads = db.threads.filter((x) => !tids.has(x.id));
     db.audit(req.principal!.username, "patient.erased", t.id, cid);
@@ -1954,6 +2021,9 @@ app.post(
         "Unrecognised webhook payload: register a Kapso kind=meta webhook (recommended) or a Kapso event webhook",
       );
     }
+    if (kapsoSandbox && kind !== "kapso") {
+      throw new HttpError(422, "The sandbox requires a Kapso event webhook");
+    }
     const records =
       kind === "meta"
         ? normalizeMetaPayload(body)
@@ -1962,7 +2032,7 @@ app.post(
     const deliveryKey = crypto.createHash("sha256").update(`${clinicId}:${rawIdem}`).digest("hex");
 
     const clinic = db.clinics.find((c) => c.id === clinicId);
-    if (!clinic || !clinic.number_id) {
+    if (!clinic || !clinic.number_id || (kapsoSandbox && clinic !== db.clinics[0])) {
       throw new HttpError(404, "Clinic number not configured");
     }
     if (records.length > 100) {
@@ -1989,12 +2059,18 @@ app.post(
         throw new HttpError(422, "Sender identity required");
       }
     }
+    const eligible = kapsoSandbox
+      ? records.filter((record) => record.type === "status" || record.contact === kapsoSandbox.tester)
+      : records;
+    if (records.length && !eligible.length) {
+      return res.json({ ok: true, accepted: 0 });
+    }
     if (db.deliveries.has(deliveryKey)) {
       // A previous request may have queued the delivery in memory and then failed to save it.
       await persistState();
       return res.json({ ok: true, duplicate: true });
     }
-    for (const r of records) {
+    for (const r of eligible) {
       if (r.type === "inbound") {
         const jobKey = `inbound:${clinic.id}:${r.provider_id}`;
         const existsJob = db.jobs.some((j) => j.key === jobKey);
@@ -2044,7 +2120,7 @@ app.post(
     db.deliveries.add(deliveryKey);
     await persistState();
     void runWorkerTick();
-    res.json({ ok: true, accepted: records.length });
+    res.json({ ok: true, accepted: eligible.length });
   }),
 );
 
@@ -2239,6 +2315,32 @@ app.post(
     enableAutomation(c, req.principal!.username);
     await persistState();
     res.json(computeReadiness(c));
+  }),
+);
+
+function pauseClinicAutomation(clinic: Clinic, actor: string): void {
+  clinic.enabled = false;
+  cancelPausedSends(clinic.id);
+  for (const thread of db.threads) {
+    if (thread.clinic_id === clinic.id && thread.channel === "whatsapp" && thread.mode === "bot") {
+      takeover(thread, "Clinic automation paused", actor);
+    }
+  }
+}
+
+app.post(
+  "/api/clinics/:clinicId/pause-automation",
+  requireAuth,
+  wrap(async (req, res) => {
+    const clinicId = intParam(req.params.clinicId, "clinic_id");
+    checkScope(req.principal!, clinicId);
+    ownerOrAdmin(req.principal!);
+    const clinic = db.clinics.find((c) => c.id === clinicId);
+    if (!clinic) throw new HttpError(404, "Clinic not found");
+    pauseClinicAutomation(clinic, req.principal!.username);
+    db.audit(req.principal!.username, "automation.paused", clinic.id, clinic.id);
+    await persistState();
+    res.json(computeReadiness(clinic));
   }),
 );
 
@@ -2657,7 +2759,9 @@ function setWidgetCors(res: Response): void {
 function buildWhatsAppHandoffUrl(clinic: Clinic): string | null {
   const digits = String(clinic.phone || "").replace(/\D/g, "");
   if (digits.length < 8) return null;
-  const text = encodeURIComponent(`Hi ${clinic.name}, I visited your website and would like to book an appointment.`);
+  const action = clinic.booking_mode === "enquiries" ? "ask about your services." :
+    clinic.booking_mode === "tokens" ? "request a queue token." : "book an appointment.";
+  const text = encodeURIComponent(`Hi ${clinic.name}, I visited your website and would like to ${action}`);
   return `https://wa.me/${digits}?text=${text}`;
 }
 
@@ -2687,6 +2791,7 @@ app.get(
       fee: clinic.fee,
       timezone: clinic.timezone,
       booking_mode: clinic.booking_mode || "slots",
+      business_type: clinic.business_type || null,
       schedule: {
         open: clinic.schedule.open,
         close: clinic.schedule.close,
@@ -2959,11 +3064,9 @@ app.put(
     const clinic = db.clinics.find((c) => c.id === clinicId);
     if (!clinic) throw new HttpError(404, "Clinic not found");
     const b = req.body || {};
-    const mode = String(b.booking_mode || clinic.booking_mode || "slots");
-    if (!["slots", "tokens", "hybrid"].includes(mode)) {
-      throw new HttpError(422, "booking_mode must be slots, tokens, or hybrid");
-    }
-    clinic.booking_mode = mode as Clinic["booking_mode"];
+    const mode = bookingMode(b.booking_mode ?? clinic.booking_mode ?? "slots");
+    if (!mode) throw new HttpError(422, "Choose appointments, tokens, hybrid or enquiries");
+    clinic.booking_mode = mode;
     if (Array.isArray(b.token_sessions) && b.token_sessions.length > 0) {
       const cleaned: TokenSessionConfig[] = [];
       for (const raw of b.token_sessions.slice(0, 6)) {
@@ -3006,7 +3109,7 @@ app.get(
       worker_healthy: db.workerHeartbeat > nowSec() - 60,
       worker_last_seen: db.workerHeartbeat || null,
       kapso_configured: Boolean(KAPSO_API_KEY && KAPSO_WEBHOOK_SECRET),
-      kapso_live_verified: false,
+      kapso_sandbox: Boolean(kapsoSandbox),
       clerk_enabled: isClerkEnabled(),
       ai_mode: "Approved rules and FAQs only",
       voice_tools_configured: Boolean(VOICE_TOOL_KEY),
@@ -3072,17 +3175,55 @@ async function main() {
     throw new Error("APP_MODE must be demo or production");
   }
   validateProductionConfig();
+  const port = Number(process.env.PORT || 3000);
+  const webhookPort = Number(process.env.KAPSO_SANDBOX_WEBHOOK_PORT || 3003);
+  const sandboxClinicPhone = process.env.KAPSO_SANDBOX_CLINIC_PHONE?.trim();
+  if (kapsoSandbox) {
+    if (APP_MODE !== "demo" || isPostgresConfigured()) {
+      throw new Error("Kapso sandbox requires APP_MODE=demo and an empty DATABASE_URL");
+    }
+    if (!/^\d+$/.test(kapsoSandbox.numberId) || !/^[1-9]\d{7,14}$/.test(kapsoSandbox.tester)) {
+      throw new Error("Set KAPSO_SANDBOX_PHONE_NUMBER_ID and KAPSO_SANDBOX_TEST_PHONE with the country code");
+    }
+    if (!KAPSO_WEBHOOK_SECRET.trim()) {
+      throw new Error("Set KAPSO_WEBHOOK_SECRET for the sandbox webhook");
+    }
+    if (sandboxClinicPhone && !/^\+[1-9]\d{7,14}$/.test(sandboxClinicPhone)) {
+      throw new Error("KAPSO_SANDBOX_CLINIC_PHONE must include + and the country code");
+    }
+    if (!Number.isInteger(webhookPort) || webhookPort < 1 || webhookPort > 65535 || webhookPort === port) {
+      throw new Error("KAPSO_SANDBOX_WEBHOOK_PORT must be a valid port separate from PORT");
+    }
+  }
   await initPersistence();
   db.bootstrap();
+  recoverInterruptedJobs();
+  if (kapsoSandbox) {
+    db.clinics[0].number_id = kapsoSandbox.numberId;
+    if (sandboxClinicPhone) db.clinics[0].phone = sandboxClinicPhone;
+  }
   await persistState();
   startWorker();
 
-  const PORT = Number(process.env.PORT || 3000);
-  app.listen(PORT, "0.0.0.0", () => {
+  const host = kapsoSandbox ? "127.0.0.1" : "0.0.0.0";
+  app.listen(port, host, () => {
     console.log(
-      `Jyutrix Clinic Reception running on http://0.0.0.0:${PORT} (mode=${APP_MODE}, db=${getDatabaseDialect()}, clerk=${isClerkEnabled() ? "on" : "off"})`,
+      `Jyutrix Clinic Reception running on http://${host}:${port} (mode=${APP_MODE}, db=${getDatabaseDialect()}, clerk=${isClerkEnabled() ? "on" : "off"})`,
     );
   });
+  if (kapsoSandbox) {
+    const webhookPath = `/webhooks/kapso/${db.clinics[0].id}`;
+    const receiver = createServer((req, res) => {
+      if (req.method === "POST" && req.url === webhookPath) {
+        app(req, res);
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    receiver.listen(webhookPort, host, () => {
+      console.log(`Sandbox webhook receiver on http://${host}:${webhookPort}${webhookPath}`);
+    });
+  }
 }
 
 main().catch((err) => {

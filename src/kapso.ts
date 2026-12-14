@@ -8,6 +8,12 @@ export const REMINDER_BUTTON_TEMPLATE =
   process.env.REMINDER_BUTTON_TEMPLATE || "jyutrix_appointment_reminder_buttons";
 export const TEMPLATE_LANGUAGE = process.env.TEMPLATE_LANGUAGE || "en_US";
 
+const sandboxNumberId = (process.env.KAPSO_SANDBOX_PHONE_NUMBER_ID || "").trim();
+const sandboxTester = (process.env.KAPSO_SANDBOX_TEST_PHONE || "").trim().replace(/^\+/, "");
+export const kapsoSandbox = sandboxNumberId || sandboxTester
+  ? { numberId: sandboxNumberId, tester: sandboxTester }
+  : null;
+
 export interface NormalizedRecord {
   type: "inbound" | "status";
   number_id: string;
@@ -267,6 +273,9 @@ export interface SendResult {
 }
 
 async function postKapsoMessage(numberId: string, payload: Record<string, any>): Promise<SendResult> {
+  if (kapsoSandbox && (numberId !== kapsoSandbox.numberId || payload.to !== kapsoSandbox.tester || payload.type !== "text")) {
+    return { outcome: "failed", error: "Sandbox sends are limited to text for the configured tester" };
+  }
   if (!KAPSO_API_KEY) {
     return { outcome: "failed", error: "KAPSO_API_KEY is not configured on the server" };
   }
@@ -287,26 +296,31 @@ async function postKapsoMessage(numberId: string, payload: Record<string, any>):
       body: JSON.stringify(payload),
       signal: controller.signal,
     });
-    clearTimeout(timeout);
-
-    const data: any = await res.json().catch(() => ({}));
     if (res.ok) {
+      const data: any = await res.json();
       const providerId = String(data?.messages?.[0]?.id || data?.id || "");
-      return { outcome: "accepted", providerId };
+      return providerId
+        ? { outcome: "accepted", providerId }
+        : { outcome: "uncertain", error: "Kapso acknowledged the request without a message ID. Check Kapso before sending again." };
     }
-    const errMsg =
-      data?.error?.message || data?.detail || data?.message || `Provider HTTP ${res.status}`;
-    if (res.status === 429 || res.status >= 500) {
-      return { outcome: "retry", error: String(errMsg) };
+    await res.body?.cancel().catch(() => {});
+    if (res.status === 429) {
+      return { outcome: "retry", error: "Kapso rate limit reached (HTTP 429)" };
     }
-    return { outcome: "failed", error: String(errMsg) };
+    if (res.status >= 500) {
+      return { outcome: "uncertain", error: `Kapso HTTP ${res.status}. Check Kapso before sending again.` };
+    }
+    if (res.status === 401 || res.status === 403) {
+      return { outcome: "failed", error: `Kapso rejected the API key or its access (HTTP ${res.status})` };
+    }
+    return { outcome: "failed", error: `Kapso declined the message (HTTP ${res.status}). Check Kapso for details.` };
   } catch (err: any) {
-    clearTimeout(timeout);
-    // Network timeout or socket drop after request may have been sent: never auto-retry!
     return {
       outcome: "uncertain",
-      error: `Uncertain delivery (${err?.name === "AbortError" ? "request timed out" : err?.message || "network error"}). Check Kapso logs before retrying.`,
+      error: `Uncertain delivery (${err?.name === "AbortError" ? "request timed out" : "provider response unavailable"}). Check Kapso before sending again.`,
     };
+  } finally {
+    clearTimeout(timeout);
   }
 }
 
@@ -366,7 +380,7 @@ export async function registerKapsoWebhook(
   numberId: string,
   webhookUrl: string,
   kind: "meta" | "kapso" = "meta",
-): Promise<{ ok: boolean; status: number; data: any }> {
+): Promise<{ ok: boolean; status: number; webhookId: string | null }> {
   if (!KAPSO_API_KEY || !KAPSO_WEBHOOK_SECRET) {
     throw new Error("KAPSO_API_KEY and KAPSO_WEBHOOK_SECRET must be set");
   }
@@ -397,6 +411,7 @@ export async function registerKapsoWebhook(
       },
     }),
   });
-  const data = await res.json().catch(() => ({}));
-  return { ok: res.ok, status: res.status, data };
+  const response: any = await res.json().catch(() => ({}));
+  const webhookId = typeof response?.data?.id === "string" ? response.data.id : null;
+  return { ok: res.ok, status: res.status, webhookId };
 }

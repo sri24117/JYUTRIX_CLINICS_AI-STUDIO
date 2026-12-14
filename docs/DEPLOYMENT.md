@@ -92,7 +92,9 @@ For the staging resilience drill, create a clinic and a confirmed appointment an
 
 ## Retention and monitoring
 
-The worker runs a retention pass after startup and then daily. It deletes live message text, finished jobs, and enquiries and sales leads with no activity older than `RETENTION_DAYS`. Compose defaults to 90 days and production requires a positive whole number. Each pass that deletes something leaves a `retention.applied` entry in the audit log. Use patient deletion in the workspace for erasure requests. Provider-held content and backups have their own retention schedules.
+The worker runs a retention pass after startup and then daily. It deletes live message text, finished jobs, voice call records, and inactive enquiries and sales leads older than `RETENTION_DAYS`. Compose defaults to 90 days and production requires a positive whole number. The privacy page displays the configured period. Each pass that deletes something leaves a `retention.applied` entry in the audit log. Use patient deletion in the workspace for erasure requests. Provider-held content and backups have their own retention schedules.
+
+Set `PUBLIC_OPERATOR_NAME`, `PUBLIC_OPERATOR_ADDRESS`, `PUBLIC_HOSTING_LOCATION`, and `PUBLIC_SUPPORT_EMAIL` to the approved operator details before publishing. Set `PUBLIC_SALES_WHATSAPP` only for an approved public business contact. Verify the footer, privacy notice, and contact links on the deployed domain. Capture the operator’s approval of the privacy notice and offboarding schedule in the release record.
 
 Record the alert destination and named owner in the [release checklist](RELEASE_CHECKLIST.yaml). Configure these alert checks for the production host and confirm the destination receives a test alert.
 

@@ -34,7 +34,7 @@
       <p class="legal-meta">Last updated 12 December 2026. This page explains in plain language how we handle personal data. It is not legal advice.</p>
 
       <h2>Who we are</h2>
-      <p>Jyutrix is run by TODO(company): legal or trading name, TODO(company): city and address. We provide WhatsApp reception software for clinics, and we set it up and support it.</p>
+      <p>Jyutrix is operated by <!--PUBLIC:OPERATOR-->. We provide WhatsApp reception software for clinics.</p>
       <p>For patient data, the clinic decides what is collected and why, and we handle it on the clinic's instructions. Under India's Digital Personal Data Protection Act, the clinic is the Data Fiduciary and we are its Data Processor. For details you give us yourself, for example when you request a demo, we decide how they are used.</p>
 
       <h2>What we collect</h2>
@@ -43,6 +43,7 @@
         <li><strong>Clinic staff accounts:</strong> username, email address, role and the clinic you belong to, plus a record of sign-ins and important actions.</li>
         <li><strong>Patient data, on the clinic's behalf:</strong> name, phone number, WhatsApp messages exchanged with the clinic, appointments, and anything clinic staff record (attendance, payments, enquiry notes, waitlist and reminder choices).</li>
         <li><strong>Website chat widget:</strong> the questions you type. If you request a callback, we record your name, phone number, any service interest you share, and when you agreed to be contacted about that request.</li>
+        <li><strong>Voice reception, where the clinic enables it:</strong> caller details, call timing, outcome, and any transcript or summary the provider sends to Jyutrix.</li>
       </ul>
       <p>We do not ask for medical records, and patients should not send them through WhatsApp booking. Messages that look medical are passed to clinic staff instead of being answered automatically.</p>
 
@@ -56,19 +57,21 @@
       <p>We do not sell personal data, and we do not use it for advertising.</p>
 
       <h2>Where it is stored</h2>
-      <p>Data is stored in a PostgreSQL database on our server at TODO(company): hosting provider and country. WhatsApp messages also pass through Kapso and Meta (WhatsApp) to reach patients' phones.</p>
+      <p>Jyutrix stores data in PostgreSQL.<!--PUBLIC:HOSTING--> WhatsApp messages also pass through Kapso and Meta to reach patients’ phones.</p>
 
       <h2>How long we keep it</h2>
       <ul>
-        <li><strong>Demo requests:</strong> until we close your enquiry, or sooner if you ask us to delete it. A request with no activity for 90 days is deleted automatically.</li>
-        <li><strong>Messages and enquiries:</strong> WhatsApp message text is deleted automatically 90 days after it was written, and a clinic's enquiry records 90 days after their last activity. Appointment records (attendance and payments) and the patient's name and number are kept while the clinic uses Jyutrix, unless the patient is erased sooner.</li>
-        <li><strong>Other patient data:</strong> for as long as the clinic uses Jyutrix, unless the clinic or the patient asks for it to be deleted. The clinic can erase a patient's conversations and anonymise their appointments at any time. When a clinic stops using Jyutrix, we delete its patient data within TODO(company): number of days after the service ends.</li>
+        <li><strong>Demo requests:</strong> we delete requests automatically after <!--PUBLIC:RETENTION_DAYS--> days without activity.</li>
+        <li><strong>Messages, enquiries and voice calls:</strong> message text is deleted automatically <!--PUBLIC:RETENTION_DAYS--> days after it was written. We use the same period for enquiries after their last activity and for voice records after the call ends or Jyutrix receives the record, whichever is later.</li>
+        <li><strong>Other patient data:</strong> the clinic can erase a patient’s records and anonymise their appointment and queue history. Appointment records preserve attendance and payment information. The clinic’s written agreement sets the schedule for export and deletion after the service ends.</li>
+        <li><strong>Backups and provider copies:</strong> these have separate retention schedules. A request to remove copies held by a provider is handled with the clinic.</li>
       </ul>
 
       <h2>Who we share it with</h2>
       <ul>
         <li><strong>Kapso</strong>, our WhatsApp API provider, and <strong>Meta</strong> (WhatsApp), to send and receive messages.</li>
-        <li><strong>Our hosting provider</strong>, TODO(company): hosting provider, which runs the server.</li>
+        <li><strong>Our hosting provider</strong>, which runs the server.</li>
+        <li><strong>The clinic’s voice provider</strong>, when the clinic enables voice reception.</li>
         <li><strong>Clerk</strong>, only if a clinic uses Clerk sign-in, for staff sign-in details.</li>
       </ul>
       <p>We share data with no one else, unless the law requires it.</p>
@@ -78,9 +81,9 @@
       <p><strong>Patients:</strong> please contact your clinic first, because it decides how your data is used. We will help the clinic act on your request. <strong>Everyone else:</strong> contact us directly.</p>
 
       <h2>Contact</h2>
-      <p>For privacy questions or complaints, email TODO(company): contact email or message us on <a href="https://wa.me/910000000000">WhatsApp</a><!-- TODO(company): sales WhatsApp number in the wa.me link -->. We aim to reply within 7 days.</p>
+      <p>For privacy questions or complaints, contact your clinic about patient records. For other questions, use <!--PUBLIC:CONTACT-->.</p>
     </main>
 
-    <footer class="footer"><div class="container footer-row"><a class="brand" href="/"><span class="brand-icon" aria-hidden="true">J</span> jyutrix</a><p>TODO(company): legal or trading name · TODO(company): city<br /><a href="mailto:TODO(company)-contact-email">TODO(company): contact email</a> · <a href="https://wa.me/910000000000">WhatsApp</a><!-- TODO(company): sales WhatsApp number in the wa.me link --></p><nav class="footer-links" aria-label="Footer"><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/app">Clinic sign in</a></nav><p>© 2026 Jyutrix</p></div></footer>
+    <footer class="footer"><div class="container footer-row"><a class="brand" href="/"><span class="brand-icon" aria-hidden="true">J</span> jyutrix</a><p><!--PUBLIC:OPERATOR--><br /><!--PUBLIC:CONTACT--></p><nav class="footer-links" aria-label="Footer"><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/app">Clinic sign in</a></nav><p>© 2026 Jyutrix</p></div></footer>
   </body>
 </html>

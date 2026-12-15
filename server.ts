@@ -98,6 +98,9 @@ import { BUSINESS_TYPES, WORKFLOWS, bookingMode, readWorkspaceSetup } from "./sr
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FRONTEND_DIR = path.resolve(__dirname, "frontend");
+// Minimum length for passwords people choose themselves. Login is rate-limited per IP.
+const MIN_PASSWORD_LENGTH = 8;
+const MAX_PASSWORD_LENGTH = 128;
 const PAGE_CSP = [
   "default-src 'self'",
   "base-uri 'self'",
@@ -293,6 +296,39 @@ function nonDoctorStaff(user: Principal): void {
   if (user.role === "doctor") {
     throw new HttpError(403, "Doctors do not have access to this workspace view");
   }
+}
+
+/** A valid IANA time zone name, or a 422. A bad name would make every date calculation for the clinic throw. */
+function validTimezone(value: unknown): string {
+  const tz = String(value ?? "").trim();
+  try {
+    if (!tz) throw new Error("empty");
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    return tz;
+  } catch {
+    throw new HttpError(422, "Choose a valid time zone, for example Asia/Kolkata");
+  }
+}
+
+/** Validates a clinic or doctor schedule from a request body and returns a clean copy, or throws a 422. */
+function normalizeSchedule(s: any, fallbackDuration = 30): ReturnType<typeof defaultSchedule> {
+  const isTime = (v: unknown) => typeof v === "string" && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(v);
+  if (!s || typeof s !== "object") {
+    throw new HttpError(422, "Schedule requires valid HH:MM open/close times and integer duration (5-120 mins)");
+  }
+  const dur = Number(s.duration ?? fallbackDuration);
+  if (!isTime(s.open) || !isTime(s.close) || s.open >= s.close || !Number.isInteger(dur) || dur < 5 || dur > 120) {
+    throw new HttpError(422, "Schedule requires valid HH:MM open/close times and integer duration (5-120 mins)");
+  }
+  return {
+    open: s.open,
+    close: s.close,
+    duration: dur,
+    closed_days: Array.isArray(s.closed_days) ? s.closed_days.filter((d: any) => Number.isInteger(d) && d >= 0 && d <= 6) : [],
+    breaks: Array.isArray(s.breaks) ? s.breaks.filter((g: any) => g && isTime(g.start) && isTime(g.end) && g.start < g.end) : [],
+    leave_dates: Array.isArray(s.leave_dates) ? s.leave_dates.map((d: any) => String(d).trim()).filter((d: string) => /^\d{4}-\d{2}-\d{2}$/.test(d)).slice(0, 365) : [],
+    walkin_windows: Array.isArray(s.walkin_windows) ? s.walkin_windows.filter((w: any) => w && isTime(w.start) && isTime(w.end) && w.start < w.end) : [],
+  };
 }
 
 function intParam(value: unknown, name = "id"): number {
@@ -536,6 +572,11 @@ app.use("/static", express.static(FRONTEND_DIR));
 app.get("/health", async (_req, res) => {
   try {
     await checkDatabaseHealth();
+    // Reminders and replies are sent by the background worker; if it has stopped, the app is not healthy
+    // even though pages still load. Five minutes allows for a slow batch of sends.
+    if (db.workerHeartbeat && db.workerHeartbeat < nowSec() - 300) {
+      throw new Error(`Background worker last ran ${nowSec() - db.workerHeartbeat}s ago`);
+    }
     res.json({ status: "ok" });
   } catch (err) {
     console.error("[Jyutrix] Health check failed:", err);
@@ -691,8 +732,8 @@ app.post(
     if (username.length < 3 || username.length > 100) {
       throw new HttpError(422, "Username or email must be 3–100 characters");
     }
-    if (password.length < 12 || password.length > 128) {
-      throw new HttpError(422, "Password must be at least 12 characters");
+    if (password.length < MIN_PASSWORD_LENGTH || password.length > MAX_PASSWORD_LENGTH) {
+      throw new HttpError(422, `Password must be ${MIN_PASSWORD_LENGTH}–${MAX_PASSWORD_LENGTH} characters`);
     }
     if (db.users.some((u) => u.username === username || (email && u.email === email))) {
       throw new HttpError(409, "An account with this username or email already exists");
@@ -768,8 +809,8 @@ app.post(
     if (!verifyPassword(current, user.password_hash)) {
       throw new HttpError(401, "Current password incorrect");
     }
-    if (nextPass.length < 16 || nextPass.length > 128) {
-      throw new HttpError(422, "New password must be between 16 and 128 characters");
+    if (nextPass.length < MIN_PASSWORD_LENGTH || nextPass.length > MAX_PASSWORD_LENGTH) {
+      throw new HttpError(422, `New password must be between ${MIN_PASSWORD_LENGTH} and ${MAX_PASSWORD_LENGTH} characters`);
     }
     user.password_hash = hashPassword(nextPass);
     for (const [k, s] of db.sessions.entries()) {
@@ -923,7 +964,7 @@ app.post(
       doctor: String(b.doctor || "").trim(),
       phone: String(b.phone || "").trim(),
       address: String(b.address || "").trim(),
-      timezone: String(b.timezone || "Asia/Kolkata"),
+      timezone: validTimezone(b.timezone || "Asia/Kolkata"),
       fee,
       schedule: b.schedule || defaultSchedule(),
       services: Array.isArray(b.services) && b.services.length ? b.services : ["General consultation"],
@@ -998,28 +1039,17 @@ app.put(
     if (!Number.isFinite(nextFee) || nextFee < 0 || nextFee > 1_000_000) {
       throw new HttpError(422, "Consultation fee must be a valid non-negative number");
     }
+    // Check the time zone and schedule before changing anything, so a refused save keeps nothing.
+    const nextTimezone = validTimezone(b.timezone ?? clinic.timezone);
+    const nextSchedule = b.schedule ? normalizeSchedule(b.schedule, clinic.schedule.duration) : null;
     clinic.name = String(b.name ?? clinic.name).trim();
     clinic.doctor = String(b.doctor ?? clinic.doctor).trim();
     clinic.phone = String(b.phone ?? clinic.phone).trim();
     clinic.address = String(b.address ?? clinic.address).trim();
-    clinic.timezone = String(b.timezone ?? clinic.timezone);
+    clinic.timezone = nextTimezone;
     clinic.fee = Math.round(nextFee);
-    if (b.schedule) {
-      const s = b.schedule;
-      const isTime = (v: unknown) => typeof v === "string" && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(v);
-      const dur = Number(s.duration ?? clinic.schedule.duration);
-      if (!isTime(s.open) || !isTime(s.close) || s.open >= s.close || !Number.isInteger(dur) || dur < 5 || dur > 120) {
-        throw new HttpError(422, "Schedule requires valid HH:MM open/close times and integer duration (5-120 mins)");
-      }
-      clinic.schedule = {
-        open: s.open,
-        close: s.close,
-        duration: dur,
-        closed_days: Array.isArray(s.closed_days) ? s.closed_days.filter((d: any) => Number.isInteger(d) && d >= 0 && d <= 6) : [],
-        breaks: Array.isArray(s.breaks) ? s.breaks.filter((g: any) => g && isTime(g.start) && isTime(g.end) && g.start < g.end) : [],
-        leave_dates: Array.isArray(s.leave_dates) ? s.leave_dates.map((d: any) => String(d).trim()).filter((d: string) => /^\d{4}-\d{2}-\d{2}$/.test(d)).slice(0, 365) : [],
-        walkin_windows: Array.isArray(s.walkin_windows) ? s.walkin_windows.filter((w: any) => w && isTime(w.start) && isTime(w.end) && w.start < w.end) : [],
-      };
+    if (nextSchedule) {
+      clinic.schedule = nextSchedule;
     }
     if (Array.isArray(b.services)) {
       clinic.services = b.services.map((s: any) => String(s ?? "").trim().slice(0, 120)).filter(Boolean).slice(0, 100);
@@ -1150,8 +1180,13 @@ app.post(
     const username = String(b.username || email || "").trim();
     const password = String(b.password || (isClerkEnabled() ? crypto.randomBytes(24).toString("hex") : ""));
     const role = String(b.role || "receptionist");
-    if (username.length < 3 || password.length < 16 || !["owner", "receptionist", "doctor"].includes(role)) {
-      throw new HttpError(422, "Valid username, 16+ char password, and role are required");
+    if (
+      username.length < 3 ||
+      password.length < MIN_PASSWORD_LENGTH ||
+      password.length > MAX_PASSWORD_LENGTH ||
+      !["owner", "receptionist", "doctor"].includes(role)
+    ) {
+      throw new HttpError(422, `Valid username, ${MIN_PASSWORD_LENGTH}+ character password, and role are required`);
     }
     let doctorId: number | null = null;
     if (role === "doctor" && b.doctor_id !== undefined && b.doctor_id !== null && String(b.doctor_id) !== "") {
@@ -1260,7 +1295,7 @@ app.post(
       id: db.nextId("doctors"),
       clinic_id: clinicId,
       name: String(b.name || "").trim(),
-      schedule: b.schedule || structuredClone(clinic.schedule),
+      schedule: b.schedule ? normalizeSchedule(b.schedule, clinic.schedule.duration) : structuredClone(clinic.schedule),
       active: b.active !== false,
     };
     if (doctor.name.length < 2) throw new HttpError(422, "Doctor name is required");
@@ -1289,8 +1324,9 @@ app.put(
         throw new HttpError(403, "Doctor limit for this plan reached");
       }
     }
+    const nextSchedule = b.schedule ? normalizeSchedule(b.schedule, doctor.schedule?.duration) : doctor.schedule;
     doctor.name = String(b.name ?? doctor.name).trim();
-    doctor.schedule = b.schedule || doctor.schedule;
+    doctor.schedule = nextSchedule;
     doctor.active = active;
     db.audit(req.principal!.username, "doctor.updated", doctor.id, clinic.id);
     await persistState();
@@ -2222,6 +2258,10 @@ app.post(
       return res.json({ ok: true, accepted: 0 });
     }
     if (db.deliveries.has(deliveryKey)) {
+      // The first attempt may have been recorded in memory while the database save failed.
+      // Only acknowledge a repeat once the earlier delivery is safely saved, so Kapso keeps
+      // retrying (and the message isn't lost on a restart) while PostgreSQL is unavailable.
+      await persistState();
       return res.json({ ok: true, duplicate: true });
     }
     for (const r of eligible) {

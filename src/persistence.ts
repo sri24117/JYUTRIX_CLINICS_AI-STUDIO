@@ -267,6 +267,14 @@ export async function initPersistence(): Promise<void> {
   pool.on("error", (err) => {
     console.error("[Jyutrix] Idle PostgreSQL connection failed:", err.message);
   });
+  // The pool only listens for errors on idle connections. If the database drops while a
+  // connection is in use (a save or a health check), pg emits "error" on that client, and an
+  // unhandled "error" event would crash the whole app. The query itself still fails and is handled.
+  pool.on("connect", (client) => {
+    client.on("error", (err) => {
+      console.error("[Jyutrix] PostgreSQL connection lost while in use:", err.message);
+    });
+  });
 
   const client = await pool.connect();
   try {

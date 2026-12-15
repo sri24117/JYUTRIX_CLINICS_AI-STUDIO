@@ -200,7 +200,9 @@ export function launchRecallCampaign(
       const body = customMsg
         ? customMsg.replaceAll("{Patient}", cand.patient_name)
         : spec.buildMessage(clinic, cand.patient_name);
-      const text = `[Template: ${templateName}] ${body}`;
+      // This text is what the patient reads when the 24-hour window is open (sent as plain text),
+      // so it must not carry internal labels such as the template name.
+      const text = body;
       queueTemplateJob(
         clinic,
         thread,

@@ -1,6 +1,10 @@
 (function () {
   "use strict";
 
+  if (window.JyutrixWidget && document.getElementById("jyutrix-widget-host")) {
+    return;
+  }
+
   var scriptEl = document.currentScript;
   var scriptSrc = (scriptEl && scriptEl.src) || window.location.origin + "/widget.js";
   var origin;
@@ -37,6 +41,8 @@
 
   function ensureHost() {
     if (state.host && document.body.contains(state.host)) return;
+    var existing = document.getElementById("jyutrix-widget-host");
+    if (existing && existing !== state.host) existing.remove();
     var host = document.createElement("div");
     host.id = "jyutrix-widget-host";
     document.body.appendChild(host);
@@ -48,6 +54,7 @@
 
     var launcher = el("button", "jw-launcher");
     launcher.type = "button";
+    launcher.hidden = true;
     launcher.setAttribute("aria-label", "Open clinic chat");
     launcher.appendChild(el("span", "jw-dot"));
     var launcherText = el("span", "jw-launcher-label", "Chat with clinic");
@@ -91,7 +98,9 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ question: q }),
       });
-      var data = await res.json();
+      var data = await res.json().catch(function () {
+        return {};
+      });
       if (!res.ok) {
         appendMessage("bot", data.detail || "Sorry, I could not answer right now.");
       } else {
@@ -282,7 +291,9 @@
               }),
             },
           );
-          var data = await res.json();
+          var data = await res.json().catch(function () {
+            return {};
+          });
           if (!res.ok) {
             statusBox.className = "jw-status error";
             statusBox.textContent = data.detail || "Could not submit your request.";
@@ -326,7 +337,7 @@
   }
 
   async function mount(clinicId, openImmediately) {
-    if (!clinicId) return;
+    if (!clinicId) return false;
     ensureHost();
     if (String(state.clinicId) !== String(clinicId) || !state.info) {
       state.clinicId = String(clinicId);
@@ -336,8 +347,10 @@
       try {
         var res = await fetch(origin + "/api/public/widget/" + encodeURIComponent(state.clinicId));
         if (!res.ok) {
+          state.open = false;
           if (state.launcher) state.launcher.hidden = true;
-          return;
+          if (state.panel) state.panel.hidden = true;
+          return false;
         }
         var info = await res.json();
         state.info = info;
@@ -349,7 +362,10 @@
             "Hi! Ask about " + info.name + "'s fees, timings, or services—or book on WhatsApp.",
         );
       } catch (e) {
-        return;
+        state.open = false;
+        if (state.launcher) state.launcher.hidden = true;
+        if (state.panel) state.panel.hidden = true;
+        return false;
       }
     }
     if (openImmediately) {
@@ -357,6 +373,7 @@
       state.panel.hidden = false;
     }
     if (state.open) renderPanel();
+    return true;
   }
 
   window.JyutrixWidget = {

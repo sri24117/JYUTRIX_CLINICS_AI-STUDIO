@@ -8,6 +8,7 @@ form?.addEventListener("submit", async (event) => {
   const submit = form.querySelector("button[type=submit]");
   submit.disabled = true;
   const fields = Object.fromEntries(new FormData(form));
+  fields.phone = String(fields.phone || "").trim();
   fields.consent = form.elements.consent.checked;
   try {
     const response = await fetch("/api/leads", {
@@ -15,12 +16,12 @@ form?.addEventListener("submit", async (event) => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(fields),
     });
-    const result = await response.json();
+    const result = await response.json().catch(() => ({}));
     if (!response.ok) {
       const errors = Array.isArray(result.detail)
         ? result.detail.map((item) => item.msg).join(" ")
         : result.detail;
-      throw new Error(errors || "We could not send your request. Please try again.");
+      throw new Error(errors || `Request failed (${response.status}). We could not send your request. Please try again.`);
     }
     form.reset();
     status.textContent = result.message || "Thanks — your request has been received.";

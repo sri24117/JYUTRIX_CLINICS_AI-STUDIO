@@ -31,7 +31,8 @@ We configure, host, and run your clinic's front-desk workflow so enquiries, book
 | **Pilot (30 days)** | **₹4,999** one-time | — | WhatsApp receptionist, supervised setup, go-live checklist *(credited in full against Month 1 of Starter if converted within 14 days of pilot end)* |
 | **Starter (WhatsApp)** | **₹4,999 / mo** | **₹4,249 / mo** | 1 clinic, 1 doctor, 1 WhatsApp number, booking + reminders + missed-call follow-up + reviews + staff inbox |
 | **Growth (WhatsApp)** | **₹8,999 / mo** | **₹7,649 / mo** | Up to 5 doctors & 30 services, 24h/3h quick-reply reminders, cancellation waitlist, priority support |
-| **Voice Add-On (Telugu)** *(when live-verified)* | **+ ₹3,500 / mo** | **+ ₹2,975 / mo** | Tenglish AI receptionist booking into the same calendar; **300 voice minutes included**, then **₹10 / min** overage |
+| **Voice Add-On (Telugu)** *(when live-verified; not offered publicly before live acceptance passes)* | **+ ₹3,500 / mo** | **+ ₹2,975 / mo** | Tenglish AI receptionist booking into the same calendar; **300 voice minutes included**, then **₹10 / min** overage |
+| **Clinic Website Add-On** *(optional)* | **₹10,000** setup + **₹5,000 / mo** | — | Mobile website with approved doctor timings/services, local SEO structured data, and monthly maintenance |
 
 *Starter + Voice Add-On combined: **₹8,499 / month** (excl. GST).*
 

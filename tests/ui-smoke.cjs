@@ -27,10 +27,15 @@ w.fetch = async (url, options = {}) => {
 w.confirm = () => true;
 w.alert = () => {};
 w.HTMLDialogElement.prototype.showModal = function () {
+  if (this.open) {
+    throw new w.DOMException("The element already has an 'open' attribute.", "InvalidStateError");
+  }
   this.open = true;
 };
 w.HTMLDialogElement.prototype.close = function () {
+  if (!this.open) return;
   this.open = false;
+  this.dispatchEvent(new w.Event("close"));
 };
 w.addEventListener("error", (e) => errors.push(e.message));
 w.console.error = (...a) => errors.push(a.join(" "));
@@ -147,6 +152,13 @@ function submit(form) {
   await waitFor(() => callbackForm.querySelector(".jw-status").textContent.includes("Reception received"), "widget callback");
   assert.equal(consent.checked, false);
   w.JyutrixWidget.close();
+  // Duplicate script injection keeps a single widget host and CSS defines [hidden] rule for .jw-launcher.
+  w.eval(fs.readFileSync(path.join(root, "frontend/widget.js"), "utf8"));
+  assert.equal(w.document.querySelectorAll("#jyutrix-widget-host").length, 1);
+  const widgetCss = fs.readFileSync(path.join(root, "frontend/widget.css"), "utf8");
+  assert.match(widgetCss, /\.jw-launcher\[hidden\]\s*\{\s*display:\s*none;/);
+  const stylesCss = fs.readFileSync(path.join(root, "frontend/styles.css"), "utf8");
+  assert.match(stylesCss, /@media print[\s\S]*margin-left:\s*0/);
   $("#settings-form [name=plan]").value = "Growth";
   submit("#settings-form");
   await waitFor(() => !$("#waitlist-nav").hidden, "Growth waitlist entitlement");
@@ -185,8 +197,43 @@ function submit(form) {
     () => $("#chat-stream")?.textContent.includes("Reception here"),
     "staff reply",
   );
+  const threadItems = w.document.querySelectorAll("#thread-list .thread-item");
+  assert(threadItems.length >= 2, "expected at least 2 threads for draft isolation check");
+  const firstThreadId = $("#conversation").dataset.threadId;
+  $("#reply-text").value = "Unsent draft for first patient";
+  threadItems[1].click();
+  await waitFor(
+    () => $("#conversation")?.dataset.threadId && $("#conversation").dataset.threadId !== firstThreadId,
+    "switched inbox thread",
+  );
+  assert.equal($("#reply-text").value, "", "draft reply must not leak across threads");
   click("nav [data-view=delivery]");
   assert($("#content").textContent.includes("Every message, accounted for"));
+
+  // Enquiry modal note update in-place must not throw InvalidStateError and hides admin self-assign.
+  click("nav [data-view=enquiries]");
+  await waitFor(() => $('[data-action="new-enquiry"]'), "enquiries tab");
+  click('[data-action="new-enquiry"]');
+  await waitFor(() => $("#modal").open && $("#enquiry-form"), "new enquiry modal");
+  $("#enquiry-form [name=name]").value = "Batch1 Modal Test";
+  $("#enquiry-form [name=contact]").value = "+919999000044";
+  submit("#enquiry-form");
+  await waitFor(() => !$("#modal").open && $("#enquiry-rows")?.textContent.includes("Batch1 Modal Test"), "enquiry saved");
+  const detailsBtn = [...w.document.querySelectorAll("#enquiry-rows [data-action=open-enquiry]")].pop();
+  assert(detailsBtn, "expected details button for Batch1 Modal Test");
+  detailsBtn.click();
+  await waitFor(() => $("#modal").open && $("#enquiry-note-form"), "open enquiry modal");
+  assert.equal($("#modal [data-action=enquiry-assign]"), null, "platform admin should not see clinic-only Assign to me");
+  $("#enquiry-note-form [name=text]").value = "Batch1 follow-up note";
+  submit("#enquiry-note-form");
+  await waitFor(() => $("#modal").open && $("#modal-body").textContent.includes("Batch1 follow-up note"), "in-modal enquiry note refresh");
+  assert.equal($("#modal-toast").hidden, false);
+  assert.match($("#modal-toast").textContent, /Note saved/);
+  click("#close-modal");
+  assert.equal($("#modal-toast").hidden, true);
+
+  // Switch away from an admin-only view and log in as non-admin without crashing renderView().
+  click("nav [data-view=leads]");
   click("#logout");
   await waitFor(() => !$("#login").hidden, "logout");
   click("#tab-register");
@@ -233,6 +280,11 @@ function submit(form) {
   click('[data-action="doctor-today"]');
   await waitFor(() => !$('[data-action="doctor-today"]'), "doctor returned to today");
   assert.equal($("#change-password-btn").hidden, false);
+  click('nav [data-view="queue"]');
+  await waitFor(() => $("#queue-session-morning"), "doctor queue view");
+  for (const modeBtn of w.document.querySelectorAll('[data-action="set-booking-mode"]')) {
+    assert.equal(modeBtn.disabled, true, "doctor must not be allowed to switch booking mode");
+  }
   click("#change-password-btn");
   await waitFor(() => $("#modal").open && $("#modal #password-form"), "doctor password modal");
   click("#close-modal");

@@ -201,5 +201,20 @@ test("the privacy page says what is really deleted, and when", async () => {
   assert.ok(!privacy.includes("do not yet delete"), "privacy page still says nothing is deleted on a schedule");
   assert.ok(privacy.includes("deleted automatically 90 days"));
   assert.ok(privacy.includes("Appointment records"), "it must say appointments are kept");
+  assert.ok(privacy.includes("OpenAI"), "it must mention conditional OpenAI subprocessing");
   assert.ok(!privacy.includes("agrees a different period"), "the period is one server setting, not per clinic");
+});
+
+test("pricing section balances container tags and lead phone pattern matches placeholder", () => {
+  const pilotSection = home.match(/<section[^>]*id="pilot"[\s\S]*?<\/section>/)?.[0] || "";
+  assert.ok(pilotSection, "missing #pilot section");
+  const opens = (pilotSection.match(/<div\b/g) || []).length;
+  const closes = (pilotSection.match(/<\/div>/g) || []).length;
+  assert.equal(opens, closes, `#pilot has unbalanced divs (${opens} open vs ${closes} close)`);
+
+  const phoneInput = home.match(/<input[^>]*name="phone"[^>]*>/)?.[0] || "";
+  const placeholder = phoneInput.match(/placeholder="([^"]+)"/)?.[1] || "";
+  const pattern = phoneInput.match(/pattern="([^"]+)"/)?.[1] || "";
+  assert.ok(placeholder && pattern, "expected phone placeholder and pattern");
+  assert.match(placeholder, new RegExp(`^(?:${pattern})$`), "placeholder should satisfy its own pattern");
 });

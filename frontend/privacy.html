@@ -31,7 +31,7 @@
 
     <main class="container legal">
       <h1>Privacy</h1>
-      <p class="legal-meta">Last updated 12 December 2026. This page explains in plain language how we handle personal data. It is not legal advice.</p>
+      <p class="legal-meta">Last updated 15 December 2026. This page explains in plain language how we handle personal data. It is not legal advice.</p>
 
       <h2>Who we are</h2>
       <p>Jyutrix is operated by <!--PUBLIC:OPERATOR-->. We provide WhatsApp reception software for clinics.</p>
@@ -62,8 +62,8 @@
       <h2>How long we keep it</h2>
       <ul>
         <li><strong>Demo requests:</strong> we delete requests automatically after <!--PUBLIC:RETENTION_DAYS--> days without activity.</li>
-        <li><strong>Messages, enquiries and voice calls:</strong> message text is deleted automatically <!--PUBLIC:RETENTION_DAYS--> days after it was written. We use the same period for enquiries after their last activity and for voice records after the call ends or Jyutrix receives the record, whichever is later.</li>
-        <li><strong>Other patient data:</strong> the clinic can erase a patient’s records and anonymise their appointment and queue history. Appointment records preserve attendance and payment information. The clinic’s written agreement sets the schedule for export and deletion after the service ends.</li>
+        <li><strong>Messages, delivery jobs, enquiries and voice calls:</strong> message text and completed delivery logs are deleted automatically <!--PUBLIC:RETENTION_DAYS--> days after creation. We use the same period for enquiries after their last activity and for voice records after the call ends or Jyutrix receives the record, whichever is later.</li>
+        <li><strong>Other patient data:</strong> conversation contact headers, consent flags, queue tokens, waitlist entries, review records and recall history remain until the clinic erases a patient’s records and anonymises their appointment and queue history. Appointment records preserve attendance and payment information. The clinic’s written agreement sets the schedule for export and deletion after the service ends.</li>
         <li><strong>Backups and provider copies:</strong> these have separate retention schedules. A request to remove copies held by a provider is handled with the clinic.</li>
       </ul>
 
@@ -72,6 +72,7 @@
         <li><strong>Kapso</strong>, our WhatsApp API provider, and <strong>Meta</strong> (WhatsApp), to send and receive messages.</li>
         <li><strong>Our hosting provider</strong>, which runs the server.</li>
         <li><strong>The clinic’s voice provider</strong>, when the clinic enables voice reception.</li>
+        <li><strong>OpenAI</strong>, only on deployments configured with AI routing or staff reporting assist, to classify messages or answer staff metric questions from approved data.</li>
         <li><strong>Clerk</strong>, only if a clinic uses Clerk sign-in, for staff sign-in details.</li>
       </ul>
       <p>We share data with no one else, unless the law requires it.</p>

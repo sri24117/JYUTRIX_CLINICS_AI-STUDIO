@@ -787,6 +787,21 @@ footer {
 #toast.error {
   background: #8a3043;
 }
+.modal-toast {
+  margin-bottom: 14px;
+  padding: 10px 14px;
+  border-radius: 9px;
+  background: #173b32;
+  color: #ffffff;
+  font-size: 13px;
+  line-height: 1.45;
+}
+.modal-toast.error {
+  background: #8a3043;
+}
+.modal-toast[hidden] {
+  display: none;
+}
 dialog {
   border: 1px solid var(--line);
   border-radius: 14px;
@@ -1575,6 +1590,9 @@ button.slot-tile:hover {
     display: block;
   }
   main {
+    width: 100%;
+    max-width: none;
+    margin-left: 0;
     padding: 0;
   }
   .panel,

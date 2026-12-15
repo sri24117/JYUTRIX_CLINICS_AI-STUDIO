@@ -1,6 +1,7 @@
 :host { all: initial; font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: #16232a; }
 * { box-sizing: border-box; }
 .jw-launcher { position: fixed; right: 20px; bottom: 20px; z-index: 2147483000; display: inline-flex; align-items: center; gap: 8px; background: #136859; color: #ffffff; border: 0; border-radius: 999px; padding: 12px 18px; font-size: 14px; font-weight: 600; cursor: pointer; box-shadow: 0 10px 28px rgba(19, 104, 89, 0.28); transition: transform 0.12s ease, background 0.12s ease; }
+.jw-launcher[hidden] { display: none; }
 .jw-launcher:hover { background: #0e5347; transform: translateY(-1px); }
 .jw-dot { width: 8px; height: 8px; border-radius: 50%; background: #7ae2be; display: inline-block; }
 .jw-panel { position: fixed; right: 20px; bottom: 76px; z-index: 2147483000; width: 356px; max-width: calc(100vw - 24px); max-height: min(600px, calc(100vh - 96px)); background: #ffffff; border: 1px solid #d7e2df; border-radius: 16px; box-shadow: 0 18px 46px rgba(16, 39, 32, 0.2); display: flex; flex-direction: column; overflow: hidden; }
@@ -32,6 +33,7 @@
 .jw-status { font-size: 12px; padding: 9px 11px; border-radius: 8px; background: #e3f2ec; color: #136859; }
 .jw-status.error { background: #fcebed; color: #af3948; }
 .jw-footer { padding: 10px 12px; border-top: 1px solid #e0e8e8; background: #f5f8f7; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.jw-wa { display: inline-flex; align-items: center; justify-content: center; gap: 6px; background: #1f8a5b; color: #ffffff; text-decoration: none; font-size: 12px; font-weight: 600; padding: 7px 11px; border-radius: 8px; }
-.jw-wa:hover { background: #166e47; }
-.jw-credit { font-size: 10px; color: #7a8a90; }
+.jw-wa { display: inline-flex; align-items: center; justify-content: center; gap: 6px; background: #136859; color: #ffffff; text-decoration: none; font-size: 12px; font-weight: 600; padding: 7px 11px; border-radius: 8px; }
+.jw-wa:hover { background: #0e5347; }
+.jw-credit { font-size: 10px; color: #54646a; }
+@media (max-width: 640px) { .jw-input, .jw-textarea { font-size: 16px; } }

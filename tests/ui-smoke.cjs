@@ -209,6 +209,34 @@ function submit(form) {
   submit("#onboarding-workspace-form");
   await waitFor(() => $("#setup-body")?.textContent.includes("required steps done"), "new workspace go-live checklist");
   assert($("#clinic-select").textContent.includes("Fictional Follow-up Team"));
+
+  // Doctor UI flow: My Today, date picker, Print button, scoped tabs, and Change password modal
+  click("#logout");
+  await waitFor(() => !$("#login").hidden, "logout before doctor login");
+  $("#login-form [name=username]").value = "doctor";
+  $("#login-form [name=password]").value = "demo-doctor-2026";
+  submit("#login-form");
+  await waitFor(() => !$("#workspace").hidden && $("#doctor-body") && $("#doctor-view-date"), "doctor My Today landing");
+  assert.equal($("#workspace-nav [data-view=settings]").hidden, true);
+  assert.equal($("#workspace-nav [data-view=overview]").hidden, true);
+  assert.equal($("#workspace-nav [data-view=inbox]").hidden, true);
+  assert.equal($("#workspace-nav [data-view=doctor]").hidden, false);
+  assert($('[data-action="print-doctor-day"]'), "missing Print / PDF button in My Today");
+  w.print = () => {
+    w.__printed = true;
+  };
+  click('[data-action="print-doctor-day"]');
+  assert.equal(w.__printed, true);
+  $("#doctor-view-date").value = "2024-06-15";
+  $("#doctor-view-date").dispatchEvent(new w.Event("change", { bubbles: true }));
+  await waitFor(() => $('[data-action="doctor-today"]'), "doctor custom date selected");
+  click('[data-action="doctor-today"]');
+  await waitFor(() => !$('[data-action="doctor-today"]'), "doctor returned to today");
+  assert.equal($("#change-password-btn").hidden, false);
+  click("#change-password-btn");
+  await waitFor(() => $("#modal").open && $("#modal #password-form"), "doctor password modal");
+  click("#close-modal");
+
   assert.equal(errors.length, 0, errors.join("; "));
   console.log(
     "DOM smoke checks passed: login, booking, token queue, settings, widget consent, inbox, delivery, logout and adaptive onboarding.",

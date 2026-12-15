@@ -1529,8 +1529,57 @@ button.slot-tile:hover {
 
 
 
+.inline-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.inline-filter select { min-width: 150px; }
+.session-box {
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fafcfb;
+  margin-top: 12px;
+}
+.session-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+.session-head span { color: var(--muted); font-size: 13px; margin-right: auto; }
+.sub-pill { margin-top: 5px; }
+
 @media (max-width: 460px) {
   .panel-heading { flex-wrap: wrap; }
   .header-controls select { min-width: 0; }
   .banner { padding: 9px 12px; font-size: 12px; }
+}
+
+@media print {
+  aside,
+  header .header-controls,
+  #connection-banner,
+  #toast,
+  .actions,
+  button,
+  .copilot-form,
+  .chips {
+    display: none !important;
+  }
+  #workspace {
+    display: block;
+  }
+  main {
+    padding: 0;
+  }
+  .panel,
+  .metric {
+    box-shadow: none;
+    break-inside: avoid;
+  }
 }

@@ -1,11 +1,15 @@
 import crypto from "node:crypto";
-import { KAPSO_API_KEY, KAPSO_WEBHOOK_SECRET, nowSec } from "./store.js";
+import { APP_MODE, KAPSO_API_KEY, KAPSO_WEBHOOK_SECRET, nowSec } from "./store.js";
 
 export const KAPSO_API_VERSION = process.env.KAPSO_API_VERSION || "v24.0";
 export const KAPSO_BASE_URL = (process.env.KAPSO_BASE_URL || "https://api.kapso.ai").replace(/\/$/, "");
 export const REMINDER_TEMPLATE = process.env.REMINDER_TEMPLATE || "jyutrix_appointment_reminder";
 export const REMINDER_BUTTON_TEMPLATE =
   process.env.REMINDER_BUTTON_TEMPLATE || "jyutrix_appointment_reminder_buttons";
+export const MISSED_CALL_TEMPLATE =
+  process.env.MISSED_CALL_TEMPLATE || "jyutrix_missed_call_followup";
+export const REVIEW_TEMPLATE =
+  process.env.REVIEW_TEMPLATE || "jyutrix_visit_review";
 export const TEMPLATE_LANGUAGE = process.env.TEMPLATE_LANGUAGE || "en_US";
 
 const sandboxNumberId = (process.env.KAPSO_SANDBOX_PHONE_NUMBER_ID || "").trim();
@@ -47,10 +51,17 @@ export interface ReminderActionPayload {
   action: "confirm" | "reschedule" | "cancel";
 }
 
+function reminderHmacSecret(): string {
+  if (APP_MODE === "production" && !KAPSO_WEBHOOK_SECRET) {
+    throw new Error("KAPSO_WEBHOOK_SECRET is required in production");
+  }
+  return KAPSO_WEBHOOK_SECRET || "dev-reminder-key";
+}
+
 export function signReminderActionToken(payload: ReminderActionPayload): string {
   const data = `${payload.clinic_id}:${payload.appointment_id}:${payload.starts}:${payload.action}`;
   const sig = crypto
-    .createHmac("sha256", KAPSO_WEBHOOK_SECRET || "dev-reminder-key")
+    .createHmac("sha256", reminderHmacSecret())
     .update(`reminder:${data}`)
     .digest("hex")
     .slice(0, 24);
@@ -59,6 +70,7 @@ export function signReminderActionToken(payload: ReminderActionPayload): string 
 
 export function verifyReminderActionToken(token: string): ReminderActionPayload | null {
   if (!token || !token.startsWith("jyutrix:")) return null;
+  if (APP_MODE === "production" && !KAPSO_WEBHOOK_SECRET) return null;
   const parts = token.split(":");
   if (parts.length !== 6) return null;
   const clinic_id = Number(parts[1]);
@@ -75,7 +87,7 @@ export function verifyReminderActionToken(token: string): ReminderActionPayload 
     return null;
   }
   const expected = crypto
-    .createHmac("sha256", KAPSO_WEBHOOK_SECRET || "dev-reminder-key")
+    .createHmac("sha256", reminderHmacSecret())
     .update(`reminder:${clinic_id}:${appointment_id}:${starts}:${action}`)
     .digest("hex")
     .slice(0, 24);
@@ -121,9 +133,9 @@ export function normalizeMetaPayload(body: Record<string, any>): NormalizedRecor
           let isMedia = false;
 
           if (msgType === "text") {
-            text = String(msg?.text?.body || "").trim();
+            text = String(msg?.text?.body || "").trim().slice(0, 4000);
           } else if (msgType === "button") {
-            text = String(msg?.button?.text || msg?.button?.payload || "").trim();
+            text = String(msg?.button?.text || msg?.button?.payload || "").trim().slice(0, 4000);
             buttonPayload = msg?.button?.payload ? String(msg.button.payload) : null;
           } else if (msgType === "interactive") {
             const reply = msg?.interactive?.button_reply || msg?.interactive?.list_reply;
@@ -208,6 +220,9 @@ export function normalizeKapsoPayload(body: Record<string, any>, eventName = "")
           ? `whatsapp.message.${String(msg?.kapso?.status || "sent").toLowerCase()}`
           : "whatsapp.message.received";
     }
+    if (direction === "inbound" && /^whatsapp\.message\.(sent|delivered|read|failed)$/.test(event)) {
+      continue;
+    }
 
     const numberId = String(item?.phone_number_id || item?.conversation?.phone_number_id || "").trim();
     const providerId = String(msg?.id || "").trim();
@@ -223,9 +238,9 @@ export function normalizeKapsoPayload(body: Record<string, any>, eventName = "")
       let isMedia = false;
 
       if (msgType === "text") {
-        text = String(msg?.text?.body ?? msg?.kapso?.content ?? "").trim();
+        text = String(msg?.text?.body ?? msg?.kapso?.content ?? "").trim().slice(0, 4000);
       } else if (msgType === "button") {
-        text = String(msg?.button?.text || msg?.button?.payload || "").trim();
+        text = String(msg?.button?.text || msg?.button?.payload || "").trim().slice(0, 4000);
         buttonPayload = msg?.button?.payload ? String(msg.button.payload) : null;
       } else if (msgType === "interactive") {
         const reply = msg?.interactive?.button_reply || msg?.interactive?.list_reply;
@@ -338,32 +353,20 @@ export async function sendTextMessage(
   });
 }
 
-export async function sendReminderTemplate(
+export async function sendTemplateMessage(
   numberId: string,
   recipient: string,
-  params: [string, string, string, string],
-  options: {
-    useButtons?: boolean;
-    buttonPayloads?: [string, string, string];
-  } = {},
+  templateName: string,
+  params: string[],
+  extraComponents: any[] = [],
 ): Promise<SendResult> {
-  const templateName = options.useButtons ? REMINDER_BUTTON_TEMPLATE : REMINDER_TEMPLATE;
   const components: any[] = [
     {
       type: "body",
       parameters: params.map((value) => ({ type: "text", text: value })),
     },
+    ...extraComponents,
   ];
-  if (options.useButtons && options.buttonPayloads) {
-    options.buttonPayloads.forEach((payload, index) => {
-      components.push({
-        type: "button",
-        sub_type: "quick_reply",
-        index: String(index),
-        parameters: [{ type: "payload", payload }],
-      });
-    });
-  }
   return postKapsoMessage(numberId, {
     messaging_product: "whatsapp",
     to: recipient,
@@ -374,6 +377,46 @@ export async function sendReminderTemplate(
       components,
     },
   });
+}
+
+export async function sendReminderTemplate(
+  numberId: string,
+  recipient: string,
+  params: [string, string, string, string],
+  options: {
+    useButtons?: boolean;
+    buttonPayloads?: [string, string, string];
+  } = {},
+): Promise<SendResult> {
+  const templateName = options.useButtons ? REMINDER_BUTTON_TEMPLATE : REMINDER_TEMPLATE;
+  const extraComponents: any[] = [];
+  if (options.useButtons && options.buttonPayloads) {
+    options.buttonPayloads.forEach((payload, index) => {
+      extraComponents.push({
+        type: "button",
+        sub_type: "quick_reply",
+        index: String(index),
+        parameters: [{ type: "payload", payload }],
+      });
+    });
+  }
+  return sendTemplateMessage(numberId, recipient, templateName, params, extraComponents);
+}
+
+export async function sendMissedCallTemplate(
+  numberId: string,
+  recipient: string,
+  params: [string, string, string],
+): Promise<SendResult> {
+  return sendTemplateMessage(numberId, recipient, MISSED_CALL_TEMPLATE, params);
+}
+
+export async function sendReviewTemplate(
+  numberId: string,
+  recipient: string,
+  params: [string, string, string],
+): Promise<SendResult> {
+  return sendTemplateMessage(numberId, recipient, REVIEW_TEMPLATE, params);
 }
 
 export async function registerKapsoWebhook(

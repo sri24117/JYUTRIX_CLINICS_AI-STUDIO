@@ -61,7 +61,7 @@ export function readWorkspaceSetup(body: Record<string, unknown>) {
   }
   schedule.closed_days = Array.isArray(body.closed_days) ? [...new Set(body.closed_days)] : schedule.closed_days;
 
-  const fee = Number(body.fee ?? 0);
+  const fee = Math.round(Number(body.fee ?? 0));
   const maxTokens = Number(body.max_tokens ?? 30);
   const wait = Number(body.avg_minutes ?? 10);
   if (!Number.isFinite(fee) || fee < 0 || fee > 1_000_000 || !Number.isInteger(maxTokens) ||

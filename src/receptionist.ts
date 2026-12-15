@@ -33,6 +33,7 @@ import {
 import { onOptOut, trackWhatsApp } from "./enquiries.js";
 import { verifyReminderActionToken } from "./kapso.js";
 import { getQueueBoard, issueQueueToken } from "./queue.js";
+import { LlmClassification, classifyClinicIntent, isLlmConfigured } from "./llm.js";
 
 const MEDICAL =
   /\b(medicine|medication|dosage|diagnos|prescrib|antibiotic|chest pain|bleeding|breath|emergency|suicide|overdose|severe pain|swelling|guarantee|treatment success|pain|symptom|cure|fever)\w*|రక్త|శ్వాస|अत्यधिक|सांस/i;
@@ -115,6 +116,47 @@ export function queueReply(
   return text;
 }
 
+export function queueTemplateJob(
+  clinic: Clinic,
+  thread: Thread,
+  kind: "missed_call" | "review" | "recall",
+  text: string,
+  key: string,
+  payload: Record<string, any> = {},
+  appointmentId: number | null = null,
+): string {
+  if (db.jobs.some((j) => j.key === key)) return text;
+  const now = nowSec();
+  const msg = {
+    id: db.nextId("messages"),
+    thread_id: thread.id,
+    direction: "out" as const,
+    text,
+    provider_id: null,
+    status: thread.channel === "demo" ? "demo" : "queued",
+    created: now,
+  };
+  db.messages.push(msg);
+  if (thread.channel === "whatsapp") {
+    db.jobs.push({
+      id: db.nextId("jobs"),
+      clinic_id: clinic.id,
+      thread_id: thread.id,
+      appointment_id: appointmentId,
+      key,
+      kind,
+      status: "pending",
+      attempts: 0,
+      due: now,
+      error: "",
+      message_id: msg.id,
+      payload: { text, ...payload },
+      created: now,
+    });
+  }
+  return text;
+}
+
 export function takeover(thread: Thread, reason: string, actor = "system"): void {
   thread.mode = "human";
   thread.attention = reason;
@@ -145,7 +187,7 @@ export function triggerPostVisitReview(clinic: Clinic, appt: Appointment): Revie
   );
   if (existing) return existing;
 
-  const thread = appt.thread_id
+  let thread = appt.thread_id
     ? db.threads.find((t) => t.id === appt.thread_id && t.clinic_id === clinic.id) || null
     : db.threads.find(
         (t) =>
@@ -153,6 +195,16 @@ export function triggerPostVisitReview(clinic: Clinic, appt: Appointment): Revie
           t.contact === appt.contact &&
           (appt.source === "demo" ? t.channel === "demo" : t.channel === "whatsapp"),
       ) || null;
+
+  if (!thread && appt.consent && appt.contact.replace(/\D/g, "").length >= 7) {
+    thread = getThread(
+      clinic,
+      appt.contact,
+      appt.name,
+      appt.source === "demo" ? "demo" : "whatsapp",
+    );
+    thread.consent = true;
+  }
 
   if (!thread || thread.opted_out) return null;
   if (thread.channel === "whatsapp" && !(appt.consent || thread.consent)) return null;
@@ -180,11 +232,28 @@ export function triggerPostVisitReview(clinic: Clinic, appt: Appointment): Revie
   };
   thread.updated = now;
   const reviewUrl = clinic.google_review_url?.trim();
-  const invite = reviewUrl && URL.canParse(reviewUrl) && new URL(reviewUrl).protocol === "https:"
-    ? ` If you would like to share a public review, you can do so here: ${reviewUrl}`
+  const validReviewUrl =
+    reviewUrl && URL.canParse(reviewUrl) && new URL(reviewUrl).protocol === "https:"
+      ? reviewUrl
+      : "";
+  const invite = validReviewUrl
+    ? ` If you would like to share a public review, you can do so here: ${validReviewUrl}`
     : "";
   const msg = `Thank you for visiting ${clinic.name}! For private feedback, reply with a number from 1 to 5 (5 = excellent).${invite}`;
-  queueReply(clinic, thread, msg, `review-ask:${clinic.id}:${appt.id}`, "bot");
+  const key = `review-ask:${clinic.id}:${appt.id}`;
+  if (thread.channel === "whatsapp" && thread.last_inbound < now - SERVICE_WINDOW_SECONDS) {
+    queueTemplateJob(
+      clinic,
+      thread,
+      "review",
+      msg,
+      key,
+      { patient_name: appt.name, review_url: validReviewUrl || clinic.phone },
+      appt.id,
+    );
+  } else {
+    queueReply(clinic, thread, msg, key, "bot");
+  }
   db.audit("system", "review.requested", rec.id, clinic.id);
   return rec;
 }
@@ -312,11 +381,13 @@ function acceptWaitlistOffer(clinic: Clinic, thread: Thread, eventKey: string): 
     return "That waitlist offer has expired or is no longer available. Reply WAITLIST to join again.";
   }
   try {
+    const consented = !thread.opted_out && Boolean(thread.consent || entry.consent);
+    if (consented) thread.consent = true;
     const appt = book(clinic, thread, entry.offered_starts!, `waitlist:${entry.id}:${eventKey}`, {
       source: "whatsapp",
       name: thread.name,
       contact: thread.contact,
-      consent: thread.consent,
+      consent: consented,
       doctorId: entry.offered_doctor_id,
       serviceId: entry.offered_service_id,
     });
@@ -527,6 +598,39 @@ export function answerPublicClinicQuestion(
   };
 }
 
+export async function answerPublicClinicQuestionAsync(
+  clinic: Clinic,
+  text: string,
+): Promise<{ reply: string; matched: string; medical_disclaimer: boolean }> {
+  const syncResult = answerPublicClinicQuestion(clinic, text);
+  if (syncResult.matched !== "fallback" || !isLlmConfigured()) {
+    return syncResult;
+  }
+  const cls = await classifyClinicIntent(clinic, text);
+  if (!cls) {
+    return syncResult;
+  }
+  if (cls.intent === "medical_or_staff") {
+    return {
+      reply: `For medical symptoms, prescriptions, or clinical advice, please contact ${clinic.name} directly on ${clinic.phone}. For an emergency, please seek immediate medical care.`,
+      matched: "medical",
+      medical_disclaimer: true,
+    };
+  }
+  if (cls.intent === "faq" && cls.faq_index !== null && clinic.faqs?.[cls.faq_index]) {
+    return { reply: clinic.faqs[cls.faq_index].answer, matched: "faq", medical_disclaimer: false };
+  }
+  if (cls.intent === "fees") return answerPublicClinicQuestion(clinic, "fee");
+  if (cls.intent === "address") return answerPublicClinicQuestion(clinic, "address");
+  if (cls.intent === "hours") return answerPublicClinicQuestion(clinic, "hours");
+  if (cls.intent === "services") return answerPublicClinicQuestion(clinic, "services");
+  if (cls.intent === "greeting") return answerPublicClinicQuestion(clinic, "hello");
+  if (["book", "token", "reschedule", "cancel"].includes(cls.intent)) {
+    return answerPublicClinicQuestion(clinic, "book");
+  }
+  return syncResult;
+}
+
 function offerTokenSessions(clinic: Clinic, thread: Thread): string {
   const board = getQueueBoard(clinic);
   if (clinic.business_type && (clinic.schedule.closed_days.includes(localParts(clinic.timezone, nowSec()).weekday) ||
@@ -651,13 +755,19 @@ function digitsOnly(v: string): string {
   return String(v || "").replace(/\D/g, "");
 }
 
+function normalizeStaffPhoneKey(digits: string): string {
+  if (digits.length === 12 && digits.startsWith("91")) return digits.slice(2);
+  return digits;
+}
+
 export function isAuthorizedStaffContact(clinic: Clinic, contact: string): boolean {
   const cDigits = digitsOnly(contact);
-  if (!cDigits || !(clinic.staff_phones || []).length) return false;
+  if (cDigits.length < 10 || !(clinic.staff_phones || []).length) return false;
+  const cKey = normalizeStaffPhoneKey(cDigits);
   return (clinic.staff_phones || []).some((sp) => {
     const sDigits = digitsOnly(sp);
-    if (!sDigits) return false;
-    return sDigits === cDigits || (sDigits.length >= 10 && cDigits.endsWith(sDigits.slice(-10)));
+    if (sDigits.length < 10) return false;
+    return sDigits === cDigits || normalizeStaffPhoneKey(sDigits) === cKey;
   });
 }
 
@@ -846,6 +956,46 @@ function handleReminderAction(clinic: Clinic, thread: Thread, token: string): st
   return `Cancel appointment #${appt.id} on ${readable(clinic, appt.starts)}? Reply YES to cancel or NO to keep it.`;
 }
 
+const FALLBACK_DEFERRED = "__JYUTRIX_LLM_FALLBACK__";
+
+function addressReply(clinic: Clinic): string {
+  return clinic.address
+    ? `${clinic.name}: ${clinic.address}. Phone: ${clinic.phone}.`
+    : `Call ${clinic.phone} to ask about our location or service area.`;
+}
+
+function hoursReply(clinic: Clinic): string {
+  const s = clinic.schedule;
+  const days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+  const closedText = (s.closed_days || []).map((d) => days[d]).join(", ") || "none";
+  const enquiryOnly = clinic.booking_mode === "enquiries";
+  const tokensOnly = clinic.booking_mode === "tokens";
+  return `${clinic.name}: ${s.open}–${s.close} (${clinic.timezone}). Closed: ${closedText}. Reply ${enquiryOnly ? "STAFF for help" : tokensOnly ? "TOKEN for the queue" : "BOOK for actual availability"}.`;
+}
+
+function servicesReply(clinic: Clinic): string {
+  const isBusiness = clinic.business_type && clinic.business_type !== "healthcare";
+  if (isBusiness) {
+    return clinic.services.length
+      ? `Services: ${clinic.services.join(", ")}. Reply STAFF for details.`
+      : "Reply STAFF for details about our services.";
+  }
+  return `Clinic-approved services: ${(clinic.services || []).join(", ")}. Reply STAFF for treatment questions.`;
+}
+
+function greetingReply(clinic: Clinic): string {
+  const enquiryOnly = clinic.booking_mode === "enquiries";
+  const tokensOnly = clinic.booking_mode === "tokens";
+  const choices = enquiryOnly
+    ? "FEES, HOURS, ADDRESS or STAFF"
+    : tokensOnly
+      ? "TOKEN to join the queue, FEES, HOURS, ADDRESS or STAFF"
+      : clinic.booking_mode === "hybrid"
+        ? "BOOK for appointments, TOKEN for the queue, FEES, HOURS, ADDRESS or STAFF"
+        : "BOOK for appointments, FEES, HOURS, ADDRESS or STAFF";
+  return `Hello! I am ${clinic.name}’s automated receptionist. Reply ${choices}.${enquiryOnly || tokensOnly ? "" : " For date selection send YYYY-MM-DD."}`;
+}
+
 function reception(
   clinic: Clinic,
   thread: Thread,
@@ -853,6 +1003,7 @@ function reception(
   eventKey: string,
   buttonPayload: string | null = null,
   isMedia = false,
+  deferFallback = false,
 ): string | null {
   const t = text.trim();
   const lower = t.toLowerCase();
@@ -867,6 +1018,11 @@ function reception(
     thread.consent = false;
     thread.state = {};
     thread.generation += 1;
+    for (const appt of db.appointments) {
+      if (appt.clinic_id === clinic.id && (appt.thread_id === thread.id || appt.contact === thread.contact)) {
+        appt.consent = false;
+      }
+    }
     releaseThreadHolds(thread.id);
     let released: [number, number | null, number | null] | null = null;
     for (const entry of db.waitlist) {
@@ -1151,15 +1307,15 @@ function reception(
 
     let appt;
     try {
-      thread.consent = true;
       if (oldId) {
         appt = db.appointments.find((a) => a.id === oldId);
         if (!appt || appt.clinic_id !== clinic.id || appt.contact !== thread.contact || appt.status !== "confirmed") {
           throw new HttpError(409, "Original appointment is no longer active");
         }
-        appt.consent = true;
         const oldStarts = appt.starts;
-        reschedule(clinic, appt, starts, null, null, thread.id);
+        reschedule(clinic, appt, starts, state.doctor_id ?? null, state.service_id ?? null, thread.id);
+        appt.consent = true;
+        thread.consent = true;
         releaseThreadHolds(thread.id);
         appt.reminder_response = "rescheduled";
         appt.reminder_response_at = nowSec();
@@ -1168,9 +1324,11 @@ function reception(
       } else {
         appt = book(clinic, thread, starts, `confirm:${clinic.id}:${eventKey}`, {
           source: thread.channel === "demo" ? "demo" : "whatsapp",
+          consent: true,
           doctorId: state.doctor_id ?? null,
           serviceId: state.service_id ?? null,
         });
+        thread.consent = true;
       }
     } catch {
       releaseThreadHolds(thread.id);
@@ -1235,31 +1393,133 @@ function reception(
     return feeReply(clinic);
   }
   if (/address|location|where|ekkada|చిరునామా|ఎక్కడ|पता|कहाँ/i.test(lower)) {
-    return clinic.address ? `${clinic.name}: ${clinic.address}. Phone: ${clinic.phone}.` : `Call ${clinic.phone} to ask about our location or service area.`;
+    return addressReply(clinic);
   }
   if (/timing|hours|open|close|eppudu|సమయం|समय/i.test(lower)) {
-    const s = clinic.schedule;
-    const days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-    const closedText = (s.closed_days || []).map((d) => days[d]).join(", ") || "none";
-    return `${clinic.name}: ${s.open}–${s.close} (${clinic.timezone}). Closed: ${closedText}. Reply ${enquiryOnly ? "STAFF for help" : tokensOnly ? "TOKEN for the queue" : "BOOK for actual availability"}.`;
+    return hoursReply(clinic);
   }
   if (/service|treatment|సేవ|सेवा/i.test(lower)) {
-    if (isBusiness) return clinic.services.length
-      ? `Services: ${clinic.services.join(", ")}. Reply STAFF for details.` : "Reply STAFF for details about our services.";
-    return `Clinic-approved services: ${(clinic.services || []).join(", ")}. Reply STAFF for treatment questions.`;
+    return servicesReply(clinic);
   }
   if (["hi", "hello", "hey", "నమస్కారం", "నమస్తే", "नमस्ते"].includes(lower)) {
-    const choices = enquiryOnly ? "FEES, HOURS, ADDRESS or STAFF" : tokensOnly ? "TOKEN to join the queue, FEES, HOURS, ADDRESS or STAFF" :
-      clinic.booking_mode === "hybrid" ? "BOOK for appointments, TOKEN for the queue, FEES, HOURS, ADDRESS or STAFF" :
-      "BOOK for appointments, FEES, HOURS, ADDRESS or STAFF";
-    return `Hello! I am ${clinic.name}’s automated receptionist. Reply ${choices}.${enquiryOnly || tokensOnly ? "" : " For date selection send YYYY-MM-DD."}`;
+    return greetingReply(clinic);
   }
 
   const answer = approvedFaq(clinic, t);
   if (answer) return answer;
 
+  if (deferFallback) return FALLBACK_DEFERRED;
   takeover(thread, "Question outside approved clinic information");
   return `I have placed this question in the reception queue. Call ${clinic.phone} for immediate help.`;
+}
+
+function executeLlmIntent(
+  clinic: Clinic,
+  thread: Thread,
+  text: string,
+  cls: LlmClassification | null,
+): string {
+  if (!cls || cls.intent === "medical_or_staff") {
+    takeover(thread, "Question outside approved clinic information");
+    return `I have placed this question in the reception queue. Call ${clinic.phone} for immediate help.`;
+  }
+
+  const upcoming = db.appointments
+    .filter(
+      (a) =>
+        a.clinic_id === clinic.id &&
+        a.contact === thread.contact &&
+        (thread.channel === "demo" ? a.source === "demo" : a.source !== "demo") &&
+        a.status === "confirmed" &&
+        a.starts > nowSec(),
+    )
+    .sort((a, b) => a.starts - b.starts)[0];
+
+  switch (cls.intent) {
+    case "fees":
+      return feeReply(clinic);
+    case "address":
+      return addressReply(clinic);
+    case "hours":
+      return hoursReply(clinic);
+    case "services":
+      return servicesReply(clinic);
+    case "greeting":
+      return greetingReply(clinic);
+    case "faq":
+      if (cls.faq_index !== null && clinic.faqs?.[cls.faq_index]) {
+        return clinic.faqs[cls.faq_index].answer;
+      }
+      break;
+    case "token":
+      if (clinic.booking_mode === "enquiries") {
+        takeover(thread, "Customer requested staff follow-up");
+        return `I’ve sent your request to our team. Include what you need here, or call ${clinic.phone}.`;
+      }
+      if (clinic.booking_mode === "tokens" || clinic.booking_mode === "hybrid") {
+        return offerTokenSessions(clinic, thread);
+      }
+      return offer(clinic, thread, cls.date || text, null);
+    case "book":
+      if (clinic.booking_mode === "enquiries") {
+        takeover(thread, "Customer requested staff follow-up");
+        return `I’ve sent your request to our team. Include what you need here, or call ${clinic.phone}.`;
+      }
+      if (clinic.booking_mode === "tokens") return offerTokenSessions(clinic, thread);
+      if (upcoming) {
+        return `You already have appointment #${upcoming.id} on ${readable(clinic, upcoming.starts)}. Reply RESCHEDULE, CANCEL or STAFF.`;
+      }
+      return offer(clinic, thread, cls.date || text, null);
+    case "reschedule":
+      if (clinic.booking_mode === "enquiries") {
+        takeover(thread, "Customer requested staff follow-up");
+        return `I’ve sent your request to our team. Include what you need here, or call ${clinic.phone}.`;
+      }
+      if (!upcoming) return "No upcoming appointment was found. Reply BOOK or STAFF.";
+      return offer(clinic, thread, cls.date || text, upcoming.id);
+    case "cancel":
+      if (!upcoming) return "No upcoming appointment was found for this contact. Reply STAFF for help.";
+      thread.state = {
+        step: "cancel_confirm",
+        appointment_id: upcoming.id,
+        expires: nowSec() + 900,
+      };
+      return `Cancel appointment #${upcoming.id} on ${readable(clinic, upcoming.starts)}? Reply YES to cancel or NO to keep it.`;
+  }
+
+  takeover(thread, "Question outside approved clinic information");
+  return `I have placed this question in the reception queue. Call ${clinic.phone} for immediate help.`;
+}
+
+function prepareInbound(
+  clinic: Clinic,
+  contact: string,
+  name: string,
+  text: string,
+  options: {
+    channel?: "whatsapp" | "demo";
+    providerId?: string | null;
+    receivedAt?: number | null;
+  },
+): { thread: Thread; duplicate: boolean } {
+  const { channel = "whatsapp", providerId = null, receivedAt = null } = options;
+  const thread = getThread(clinic, contact, name, channel);
+  if (providerId && db.messages.some((m) => m.provider_id === providerId)) {
+    return { thread, duplicate: true };
+  }
+  const now = nowSec();
+  thread.last_inbound = Math.max(thread.last_inbound, Math.min(receivedAt || now, now));
+  thread.updated = now;
+  db.messages.push({
+    id: db.nextId("messages"),
+    thread_id: thread.id,
+    direction: "in",
+    text,
+    provider_id: providerId,
+    status: "received",
+    created: now,
+  });
+  return { thread, duplicate: false };
 }
 
 export function inbound(
@@ -1276,29 +1536,8 @@ export function inbound(
     isMedia?: boolean;
   } = {},
 ): { thread: Thread; reply: string | null } {
-  const {
-    channel = "whatsapp",
-    providerId = null,
-    receivedAt = null,
-    buttonPayload = null,
-    isMedia = false,
-  } = options;
-  const thread = getThread(clinic, contact, name, channel);
-  if (providerId && db.messages.some((m) => m.provider_id === providerId)) {
-    return { thread, reply: null };
-  }
-  const now = nowSec();
-  thread.last_inbound = Math.max(thread.last_inbound, Math.min(receivedAt || now, now));
-  thread.updated = now;
-  db.messages.push({
-    id: db.nextId("messages"),
-    thread_id: thread.id,
-    direction: "in",
-    text,
-    provider_id: providerId,
-    status: "received",
-    created: now,
-  });
+  const { thread, duplicate } = prepareInbound(clinic, contact, name, text, options);
+  if (duplicate) return { thread, reply: null };
 
   // Authorized staff WhatsApp command shortcut (e.g., "BLOCK 11:00 Ramesh", "WALKIN 4:30", "UNBLOCK 11:00", "SLOTS")
   const staffReply = tryStaffCommand(clinic, contact, text, eventKey);
@@ -1308,7 +1547,74 @@ export function inbound(
   }
 
   trackWhatsApp(clinic, thread);
-  const reply = reception(clinic, thread, text, eventKey, buttonPayload, isMedia);
+  const reply = reception(
+    clinic,
+    thread,
+    text,
+    eventKey,
+    options.buttonPayload ?? null,
+    Boolean(options.isMedia),
+    false,
+  );
+  if (reply) {
+    queueReply(
+      clinic,
+      thread,
+      reply,
+      `reply:${clinic.id}:${eventKey}`,
+      thread.mode === "human" ? "system" : "bot",
+    );
+  }
+  return { thread, reply };
+}
+
+export async function inboundAsync(
+  clinic: Clinic,
+  contact: string,
+  name: string,
+  text: string,
+  eventKey: string,
+  options: {
+    channel?: "whatsapp" | "demo";
+    providerId?: string | null;
+    receivedAt?: number | null;
+    buttonPayload?: string | null;
+    isMedia?: boolean;
+  } = {},
+): Promise<{ thread: Thread; reply: string | null }> {
+  const { thread, duplicate } = prepareInbound(clinic, contact, name, text, options);
+  if (duplicate) return { thread, reply: null };
+
+  if (options.channel !== "demo") {
+    const staffReply = tryStaffCommand(clinic, contact, text, eventKey);
+    if (staffReply) {
+      queueReply(clinic, thread, staffReply, `reply:${clinic.id}:${eventKey}`, "staff");
+      return { thread, reply: staffReply };
+    }
+  }
+
+  const isStopCommand = ["stop", "unsubscribe", "ఆపు", "बंद"].includes(text.trim().toLowerCase());
+  if (!isStopCommand) {
+    trackWhatsApp(clinic, thread);
+  }
+  const startGen = thread.generation;
+  let reply = reception(
+    clinic,
+    thread,
+    text,
+    eventKey,
+    options.buttonPayload ?? null,
+    Boolean(options.isMedia),
+    true,
+  );
+  if (reply === FALLBACK_DEFERRED) {
+    const cls = isLlmConfigured() ? await classifyClinicIntent(clinic, text) : null;
+    // Guard against human takeover, opt-out, or patient erasure that occurred while awaiting the LLM.
+    if (!db.threads.includes(thread) || thread.opted_out || thread.mode !== "bot" || thread.generation !== startGen) {
+      return { thread, reply: null };
+    }
+    reply = executeLlmIntent(clinic, thread, text, cls);
+  }
   if (reply) {
     queueReply(
       clinic,

@@ -16,7 +16,7 @@ export const VOICE_PACKS: VoicePackSpec[] = [
     label: "Not active (0 min)",
     minutes: 0,
     monthly_fee: 0,
-    extra_rate: 15,
+    extra_rate: 10,
     effective_per_min: 0,
   },
   {
@@ -24,23 +24,23 @@ export const VOICE_PACKS: VoicePackSpec[] = [
     label: "Voice Starter — 100 min",
     minutes: 100,
     monthly_fee: 1499,
-    extra_rate: 15,
+    extra_rate: 10,
     effective_per_min: 14.99,
   },
   {
     id: "growth_300",
-    label: "Voice Growth — 300 min",
+    label: "Voice Add-on (Telugu) — 300 min",
     minutes: 300,
-    monthly_fee: 3499,
-    extra_rate: 15,
-    effective_per_min: 11.66,
+    monthly_fee: 3500,
+    extra_rate: 10,
+    effective_per_min: 11.67,
   },
   {
     id: "pro_500",
     label: "Voice Pro — 500 min",
     minutes: 500,
     monthly_fee: 5499,
-    extra_rate: 15,
+    extra_rate: 10,
     effective_per_min: 11,
   },
 ];
@@ -95,7 +95,7 @@ export function voiceUsageForMonth(clinic: Clinic, nowInput?: number): VoiceUsag
   const costPerMin =
     typeof clinic.voice_cost_per_min === "number" && clinic.voice_cost_per_min >= 0
       ? clinic.voice_cost_per_min
-      : 6;
+      : 3.9;
   const thresholdPct = Math.max(50, Math.min(99, Number(clinic.voice_alert_threshold_pct ?? 80)));
 
   const calls = db.voice_calls.filter(
@@ -187,10 +187,14 @@ const VALID_OUTCOMES = new Set<VoiceCall["outcome"]>([
 ]);
 
 const VALID_PROVIDERS = new Set<VoiceCall["provider"]>([
-  "vapi",
+  "sarvam",
   "bolna",
+  "livekit",
   "plivo",
+  "exotel",
+  "vapi",
   "retell",
+  "telephony",
   "demo",
 ]);
 
@@ -221,7 +225,9 @@ export function normalizeVoiceWebhookPayload(raw: Record<string, any>): Normaliz
     throw new HttpError(422, "Valid clinic_id is required");
   }
 
-  const call_id = String(raw.call_id || vapiCall?.id || raw.id || "").trim().slice(0, 120);
+  const call_id = String(raw.call_id || raw.callId || raw.call_sid || vapiCall?.id || raw.id || "")
+    .trim()
+    .slice(0, 120);
   if (call_id.length < 3) {
     throw new HttpError(422, "Valid call_id is required");
   }
@@ -231,8 +237,8 @@ export function normalizeVoiceWebhookPayload(raw: Record<string, any>): Normaliz
   ).toLowerCase();
   const direction: VoiceCall["direction"] = rawDir === "outbound" ? "outbound" : "inbound";
 
-  const rawProv = String(raw.provider || (vapiMsg ? "vapi" : "vapi")).toLowerCase() as VoiceCall["provider"];
-  const provider: VoiceCall["provider"] = VALID_PROVIDERS.has(rawProv) ? rawProv : "vapi";
+  const rawProv = String(raw.provider || (vapiMsg ? "vapi" : "sarvam")).toLowerCase() as VoiceCall["provider"];
+  const provider: VoiceCall["provider"] = VALID_PROVIDERS.has(rawProv) ? rawProv : "sarvam";
 
   const caller_name = String(
     raw.caller_name || raw.name || vapiCall?.customer?.name || "Phone caller",
@@ -240,28 +246,27 @@ export function normalizeVoiceWebhookPayload(raw: Record<string, any>): Normaliz
     .trim()
     .slice(0, 120);
   const contact = String(
-    raw.contact || raw.phone || raw.from_number || raw.user_number || vapiCall?.customer?.number || "",
+    raw.contact || raw.phone || raw.caller_number || raw.from_number || raw.from || raw.user_number || vapiCall?.customer?.number || "",
   )
     .replace(/\D/g, "")
     .slice(0, 20);
 
-  const started_at = parseEpoch(raw.started_at ?? vapiCall?.startedAt, now);
-  const ended_at = parseEpoch(raw.ended_at ?? vapiCall?.endedAt, now);
+  const started_at = Math.min(now + 300, parseEpoch(raw.started_at ?? vapiCall?.startedAt, now));
+  const ended_at = Math.min(now + 300, parseEpoch(raw.ended_at ?? vapiCall?.endedAt, now));
+  const explicitDuration =
+    raw.duration_seconds ??
+    raw.duration_sec ??
+    raw.duration ??
+    vapiMsg?.durationSeconds ??
+    raw.call_length;
+  const rawDurationNum = explicitDuration !== undefined && explicitDuration !== null && explicitDuration !== ""
+    ? Number(explicitDuration)
+    : Math.max(0, ended_at - started_at);
   let duration_seconds = Math.max(
     0,
-    Math.min(
-      14400,
-      Math.round(
-        Number(
-          raw.duration_seconds ??
-            vapiMsg?.durationSeconds ??
-            raw.call_length ??
-            Math.max(0, ended_at - started_at),
-        ) || 0,
-      ),
-    ),
+    Math.min(14400, Math.round(Number.isFinite(rawDurationNum) ? rawDurationNum : 0)),
   );
-  if (duration_seconds === 0 && ended_at > started_at) {
+  if (explicitDuration === undefined && duration_seconds === 0 && ended_at > started_at) {
     duration_seconds = Math.min(14400, ended_at - started_at);
   }
 
@@ -312,7 +317,12 @@ export function recordVoiceCall(
   const matchedThread = voiceMsg
     ? db.threads.find((t) => t.id === voiceMsg.thread_id && t.clinic_id === clinic.id) || null
     : input.contact
-      ? db.threads.find((t) => t.clinic_id === clinic.id && t.contact === input.contact) || null
+      ? db.threads.find(
+          (t) =>
+            t.clinic_id === clinic.id &&
+            t.contact === input.contact &&
+            (input.provider === "demo" || t.channel === "whatsapp"),
+        ) || null
       : null;
   const matchedEnquiry = input.contact
     ? db.enquiries.find((e) => e.clinic_id === clinic.id && e.contact === input.contact) || null

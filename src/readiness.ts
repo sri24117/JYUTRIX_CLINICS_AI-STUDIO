@@ -258,7 +258,7 @@ export function computeReadiness(clinic: Clinic, nowInput?: number) {
 }
 
 export function setSignoff(clinic: Clinic, key: string, done: boolean, actor: string): void {
-  if (!SIGNOFFS[key] && !SETUP_SIGNOFFS[key]) {
+  if (!Object.hasOwn(SIGNOFFS, key) && !Object.hasOwn(SETUP_SIGNOFFS, key)) {
     throw new HttpError(404, "Unknown onboarding item");
   }
   const current = { ...(clinic.onboarding?.signoffs || {}) };

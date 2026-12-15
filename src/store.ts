@@ -50,6 +50,8 @@ export interface Clinic {
   enabled: boolean;
   template_approved: boolean;
   reminder_buttons_approved: boolean;
+  missed_call_template_approved?: boolean;
+  review_template_approved?: boolean;
   plan: string;
   monthly_fee: number;
   monthly_limit: number;
@@ -89,8 +91,9 @@ export interface User {
   email?: string | null;
   clerk_user_id?: string | null;
   password_hash: string;
-  role: "admin" | "owner" | "receptionist";
+  role: "admin" | "owner" | "receptionist" | "doctor";
   clinic_id: number | null;
+  doctor_id?: number | null;
   active: boolean;
 }
 
@@ -150,7 +153,7 @@ export interface Job {
   thread_id: number | null;
   appointment_id: number | null;
   key: string;
-  kind: "inbound" | "outbound" | "reminder";
+  kind: "inbound" | "outbound" | "reminder" | "missed_call" | "review" | "recall";
   status: string;
   attempts: number;
   due: number;
@@ -278,7 +281,7 @@ export interface VoiceCall {
   clinic_id: number;
   call_id: string;
   direction: "inbound" | "outbound";
-  provider: "vapi" | "bolna" | "plivo" | "retell" | "demo";
+  provider: "sarvam" | "bolna" | "livekit" | "plivo" | "exotel" | "vapi" | "retell" | "telephony" | "demo";
   caller_name: string;
   contact: string;
   duration_seconds: number;
@@ -468,7 +471,7 @@ export const APP_MODE = (process.env.APP_MODE || "demo").toLowerCase();
 export const PUBLIC_URL = (process.env.PUBLIC_URL || "http://localhost:3000").replace(/\/$/, "");
 export const KAPSO_API_KEY = process.env.KAPSO_API_KEY || "";
 export const KAPSO_WEBHOOK_SECRET = process.env.KAPSO_WEBHOOK_SECRET || "";
-export const VOICE_TOOL_KEY = process.env.VOICE_TOOL_KEY || "";
+export const VOICE_TOOL_KEY = (process.env.VOICE_TOOL_KEY || "").trim();
 
 export const PLAN_LIMITS: Record<string, PlanLimits> = {
   Starter: {
@@ -625,6 +628,11 @@ class MemoryStore {
 
   checkRateLimit(key: string, maximum = 10, windowSec = 300): void {
     const now = nowSec();
+    if (this.rateBuckets.size > 5000) {
+      for (const [k, b] of this.rateBuckets) {
+        if (b.resetAt <= now) this.rateBuckets.delete(k);
+      }
+    }
     let bucket = this.rateBuckets.get(key);
     if (!bucket || bucket.resetAt <= now) {
       bucket = { count: 0, resetAt: now + windowSec };
@@ -633,6 +641,18 @@ class MemoryStore {
     bucket.count += 1;
     if (bucket.count > maximum) {
       throw new HttpError(429, "Too many attempts. Try again later.");
+    }
+  }
+
+  pruneMemoryCaches(now = nowSec()): void {
+    for (const [k, s] of this.sessions) {
+      if (s.expires <= now) this.sessions.delete(k);
+    }
+    for (const [k, b] of this.rateBuckets) {
+      if (b.resetAt <= now) this.rateBuckets.delete(k);
+    }
+    if (this.audits.length > 5000) {
+      this.audits = this.audits.slice(-5000);
     }
   }
 
@@ -686,8 +706,8 @@ class MemoryStore {
         review_requests_enabled: true,
         voice_pack: "starter_100",
         voice_minutes_included: 100,
-        voice_extra_rate: 15,
-        voice_cost_per_min: 6,
+        voice_extra_rate: 10,
+        voice_cost_per_min: 3.9,
         voice_alert_threshold_pct: 80,
         booking_mode: "hybrid",
         token_sessions: defaultTokenSessions(),
@@ -695,7 +715,18 @@ class MemoryStore {
         widget_greeting: "Hello! Ask about fees, timings, or request an appointment below.",
       };
       this.clinics.push(clinic);
-      ensureCatalog(clinic);
+      const { doctors } = ensureCatalog(clinic);
+      if (!this.users.some((u) => u.username === "doctor")) {
+        this.users.push({
+          id: this.nextId("users"),
+          username: "doctor",
+          password_hash: hashPassword("demo-doctor-2026"),
+          role: "doctor",
+          clinic_id: clinic.id,
+          doctor_id: doctors[0]?.id ?? null,
+          active: true,
+        });
+      }
 
       const now = nowSec();
       this.voice_calls.push(
@@ -774,8 +805,3 @@ export function ensureCatalog(clinic: Clinic): { doctors: Doctor[]; services: Se
   }
   return { doctors, services };
 }
-
-// Keep in-process worker heartbeat fresh
-setInterval(() => {
-  db.workerHeartbeat = nowSec();
-}, 15_000).unref();

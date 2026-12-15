@@ -6,7 +6,7 @@ import {
   db,
   nowSec,
 } from "./store.js";
-import { getThread, queueReply } from "./receptionist.js";
+import { getThread, queueTemplateJob } from "./receptionist.js";
 
 export interface RecallCandidate {
   contact: string;
@@ -54,7 +54,9 @@ export function findRecallCandidates(
   daysOverride?: number | null,
 ): RecallCandidate[] {
   const now = nowSec();
-  const spec = RECALL_TEMPLATES[kind] || RECALL_TEMPLATES.six_month_checkup;
+  const spec = Object.hasOwn(RECALL_TEMPLATES, kind)
+    ? RECALL_TEMPLATES[kind]
+    : RECALL_TEMPLATES.six_month_checkup;
   const days =
     daysOverride !== undefined && daysOverride !== null && Number.isFinite(Number(daysOverride))
       ? Math.max(0, Math.min(3650, Math.round(Number(daysOverride))))
@@ -69,7 +71,13 @@ export function findRecallCandidates(
   // Pick the most recent relevant appointment per patient contact
   const byContact = new Map<string, (typeof db.appointments)[number]>();
   const clinicAppts = db.appointments
-    .filter((a) => a.clinic_id === clinic.id && Boolean(a.contact))
+    .filter(
+      (a) =>
+        a.clinic_id === clinic.id &&
+        Boolean(a.contact) &&
+        a.contact !== "deleted" &&
+        a.contact.replace(/\D/g, "").length >= 7,
+    )
     .sort((a, b) => b.starts - a.starts);
 
   for (const a of clinicAppts) {
@@ -91,12 +99,12 @@ export function findRecallCandidates(
 
   const out: RecallCandidate[] = [];
   for (const a of byContact.values()) {
+    const channel: "whatsapp" | "demo" = a.source === "demo" ? "demo" : "whatsapp";
     const thread =
       (a.thread_id ? db.threads.find((t) => t.id === a.thread_id && t.clinic_id === clinic.id) : null) ||
-      db.threads.find((t) => t.clinic_id === clinic.id && t.contact === a.contact) ||
+      db.threads.find((t) => t.clinic_id === clinic.id && t.contact === a.contact && t.channel === channel) ||
       null;
     const optedOut = Boolean(thread?.opted_out);
-    const channel: "whatsapp" | "demo" = a.source === "demo" || thread?.channel === "demo" ? "demo" : "whatsapp";
     const hasConsent = channel === "demo" ? !optedOut : Boolean(a.consent || thread?.consent);
     const daysSince = Math.floor(Math.max(0, now - a.starts) / 86400);
     out.push({
@@ -133,13 +141,17 @@ export function launchRecallCampaign(
     actor: string;
   },
 ): { campaign: RecallCampaign; dispatches: RecallDispatch[] } {
+  const now = nowSec();
+  if (!clinic.enabled || (clinic.pilot_end && clinic.pilot_end <= now)) {
+    throw new HttpError(409, "Enable automation in Go-live setup before sending recalls");
+  }
   const kind: RecallCampaign["kind"] =
-    input.kind in RECALL_TEMPLATES ? input.kind : "six_month_checkup";
+    Object.hasOwn(RECALL_TEMPLATES, input.kind) ? input.kind : "six_month_checkup";
   const spec = RECALL_TEMPLATES[kind];
-  const candidates = findRecallCandidates(clinic, kind, input.days);
+    const candidates = findRecallCandidates(clinic, kind, input.days);
   const filterSet =
     Array.isArray(input.contacts) && input.contacts.length
-      ? new Set(input.contacts.map((c) => String(c).replace(/\D/g, "")))
+      ? new Set(input.contacts.map((c) => String(c).replace(/\D/g, "")).filter((d) => d.length >= 7))
       : null;
 
   const selected = filterSet
@@ -154,7 +166,6 @@ export function launchRecallCampaign(
   const customMsg = String(input.custom_message || "").trim().slice(0, 800);
   const preview = customMsg || spec.buildMessage(clinic, "{Patient}");
 
-  const now = nowSec();
   const campaign: RecallCampaign = {
     id: db.nextId("recall_campaigns"),
     clinic_id: clinic.id,
@@ -190,7 +201,15 @@ export function launchRecallCampaign(
         ? customMsg.replaceAll("{Patient}", cand.patient_name)
         : spec.buildMessage(clinic, cand.patient_name);
       const text = `[Template: ${templateName}] ${body}`;
-      queueReply(clinic, thread, text, `recall:${campaign.id}:${cand.contact}`, "bot");
+      queueTemplateJob(
+        clinic,
+        thread,
+        "recall",
+        text,
+        `recall:${campaign.id}:${cand.contact}`,
+        { template_name: templateName, params: [cand.patient_name, clinic.name, clinic.doctor] },
+        cand.appointment_id,
+      );
       thread.updated = now;
       status = cand.channel === "demo" ? "demo_sent" : "queued";
       campaign.sent_count += 1;

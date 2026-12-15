@@ -1,8 +1,11 @@
 import { Clinic, Job, Thread, db, nowSec } from "./store.js";
 import { readable } from "./booking.js";
-import { inbound, offerWaitlistForSlot, queueReply } from "./receptionist.js";
+import { inboundAsync, offerWaitlistForSlot, queueReply } from "./receptionist.js";
 import {
+  sendMissedCallTemplate,
   sendReminderTemplate,
+  sendReviewTemplate,
+  sendTemplateMessage,
   sendTextMessage,
   signReminderActionToken,
 } from "./kapso.js";
@@ -17,8 +20,13 @@ let workerTimer: NodeJS.Timeout | null = null;
 let savePending = false;
 
 function isAutomaticSend(job: Job): boolean {
-  return job.kind === "reminder" ||
-    (job.kind === "outbound" && job.payload.actor !== "staff" && !job.payload.allow_opted_out);
+  return (
+    job.kind === "reminder" ||
+    job.kind === "missed_call" ||
+    job.kind === "review" ||
+    job.kind === "recall" ||
+    (job.kind === "outbound" && job.payload.actor !== "staff" && !job.payload.allow_opted_out)
+  );
 }
 
 function cancelSend(job: Job, reason: string): void {
@@ -121,7 +129,7 @@ function monthlyMessageUsage(clinicId: number): number {
   return db.jobs.filter(
     (j) =>
       j.clinic_id === clinicId &&
-      ["outbound", "reminder"].includes(j.kind) &&
+      ["outbound", "reminder", "missed_call", "review", "recall"].includes(j.kind) &&
       ["accepted", "sent", "delivered", "read", "uncertain"].includes(j.status) &&
       j.created >= monthStart,
   ).length;
@@ -140,7 +148,7 @@ async function processJob(job: Job): Promise<void> {
     const p = job.payload || {};
     job.status = "dispatching";
     job.attempts += 1;
-    inbound(clinic, String(p.contact || ""), String(p.name || "Patient"), String(p.text || ""), job.key, {
+    await inboundAsync(clinic, String(p.contact || ""), String(p.name || "Patient"), String(p.text || ""), job.key, {
       channel: "whatsapp",
       providerId: p.provider_id || null,
       receivedAt: Number(p.received_at) || now,
@@ -172,6 +180,10 @@ async function processJob(job: Job): Promise<void> {
     job.status = "failed";
     job.error = "Monthly outgoing message allowance reached";
     thread.attention = job.error;
+    if (job.message_id) {
+      const m = db.messages.find((x) => x.id === job.message_id);
+      if (m) m.status = "failed";
+    }
     return;
   }
 
@@ -239,6 +251,88 @@ async function processJob(job: Job): Promise<void> {
       ),
       () => appt.status === "confirmed" && appt.consent && thread.consent && appt.starts === starts &&
         starts > nowSec() && clinic.template_approved && Boolean(clinic.reminder_buttons_approved) === useButtons,
+    );
+    return;
+  }
+
+  if (job.kind === "missed_call") {
+    const windowOpen = thread.last_inbound >= now - SERVICE_WINDOW_SECONDS;
+    if (windowOpen) {
+      await dispatch(
+        job,
+        clinic,
+        thread,
+        () => sendTextMessage(clinic.number_id || "", thread.contact, String(job.payload?.text || "")),
+        () => thread.last_inbound >= nowSec() - SERVICE_WINDOW_SECONDS,
+      );
+      return;
+    }
+    if (!clinic.missed_call_template_approved) {
+      job.status = "failed";
+      job.error = "Missed-call template not marked approved in Clinic settings";
+      thread.attention = job.error;
+      if (job.message_id) {
+        const m = db.messages.find((x) => x.id === job.message_id);
+        if (m) m.status = "failed";
+      }
+      return;
+    }
+    const patientName = String(job.payload?.patient_name || thread.name || "there");
+    await dispatch(
+      job,
+      clinic,
+      thread,
+      () => sendMissedCallTemplate(clinic.number_id || "", thread.contact, [patientName, clinic.name, clinic.phone]),
+      () => Boolean(clinic.missed_call_template_approved),
+    );
+    return;
+  }
+
+  if (job.kind === "review") {
+    if (!clinic.review_template_approved) {
+      job.status = "failed";
+      job.error = "Review-request template not marked approved in Clinic settings";
+      thread.attention = job.error;
+      if (job.message_id) {
+        const m = db.messages.find((x) => x.id === job.message_id);
+        if (m) m.status = "failed";
+      }
+      return;
+    }
+    const patientName = String(job.payload?.patient_name || thread.name || "there");
+    const reviewLink = String(job.payload?.review_url || clinic.google_review_url || clinic.phone);
+    await dispatch(
+      job,
+      clinic,
+      thread,
+      () => sendReviewTemplate(clinic.number_id || "", thread.contact, [patientName, clinic.name, reviewLink]),
+      () => Boolean(clinic.review_template_approved),
+    );
+    return;
+  }
+
+  if (job.kind === "recall") {
+    const windowOpen = thread.last_inbound >= now - SERVICE_WINDOW_SECONDS;
+    if (windowOpen) {
+      await dispatch(
+        job,
+        clinic,
+        thread,
+        () => sendTextMessage(clinic.number_id || "", thread.contact, String(job.payload?.text || "")),
+        () => thread.last_inbound >= nowSec() - SERVICE_WINDOW_SECONDS,
+      );
+      return;
+    }
+    const tplName = String(job.payload?.template_name || "jyutrix_recall_checkup");
+    const params = Array.isArray(job.payload?.params)
+      ? job.payload.params.map((v: unknown) => String(v))
+      : [thread.name || "there", clinic.name, clinic.doctor];
+    await dispatch(
+      job,
+      clinic,
+      thread,
+      () => sendTemplateMessage(clinic.number_id || "", thread.contact, tplName, params),
+      () => Boolean(clinic.enabled && !thread.opted_out),
     );
   }
 }
@@ -364,9 +458,18 @@ export async function runWorkerTick(): Promise<void> {
     for (const job of dueJobs) {
       if (!["pending", "retry"].includes(job.status) || !db.jobs.includes(job)) continue;
       savePending = true;
-      await processJob(job);
+      try {
+        await processJob(job);
+      } catch (err: any) {
+        if (job.kind === "inbound" && job.status === "dispatching") {
+          job.status = "failed";
+          job.error = String(err?.message || err || "Inbound processing error").slice(0, 300);
+        }
+        console.error(`[Jyutrix Worker] Job #${job.id} error:`, err);
+      }
     }
 
+    db.pruneMemoryCaches(now);
     if (savePending) {
       await persistState();
       savePending = false;

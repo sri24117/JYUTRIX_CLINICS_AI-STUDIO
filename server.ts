@@ -55,14 +55,16 @@ import {
   followupQueue,
 } from "./src/enquiries.js";
 import {
-  answerPublicClinicQuestion,
+  answerPublicClinicQuestionAsync,
   getThread,
-  inbound,
+  inboundAsync,
   offerWaitlistForSlot,
   queueReply,
+  queueTemplateJob,
   takeover,
   triggerPostVisitReview,
 } from "./src/receptionist.js";
+import { draftFaqsFromKnowledge } from "./src/llm.js";
 import { answerCopilotQuestion } from "./src/copilot.js";
 import {
   VOICE_PACKS,
@@ -89,6 +91,7 @@ import {
   initPersistence,
   isPostgresConfigured,
   persistState,
+  persistenceStats,
 } from "./src/persistence.js";
 import { cancelPausedSends, recoverInterruptedJobs, retentionDays, runWorkerTick, startWorker } from "./src/worker.js";
 import { BUSINESS_TYPES, WORKFLOWS, bookingMode, readWorkspaceSetup } from "./src/onboarding.js";
@@ -158,8 +161,9 @@ interface Principal {
   id: number;
   username: string;
   email: string | null;
-  role: "admin" | "owner" | "receptionist";
+  role: "admin" | "owner" | "receptionist" | "doctor";
   clinic_id: number | null;
+  doctor_id: number | null;
   csrf: string;
   auth_provider: "clerk" | "local";
 }
@@ -183,7 +187,7 @@ function setSessionCookie(req: Request, res: Response, token: string): void {
   res.cookie("jyutrix_session", token, {
     httpOnly: true,
     secure,
-    sameSite: secure ? "none" : "lax",
+    sameSite: "lax",
     maxAge: 43200 * 1000,
     path: "/",
   });
@@ -194,7 +198,7 @@ function clearSessionCookie(req: Request, res: Response): void {
   res.clearCookie("jyutrix_session", {
     path: "/",
     secure,
-    sameSite: secure ? "none" : "lax",
+    sameSite: "lax",
   });
 }
 
@@ -222,6 +226,7 @@ async function requireAuth(req: Request, _res: Response, next: NextFunction): Pr
         email: user.email || identity.email || null,
         role: user.role,
         clinic_id: user.clinic_id,
+        doctor_id: user.doctor_id ?? null,
         csrf: "clerk-bearer",
         auth_provider: "clerk",
       };
@@ -252,6 +257,7 @@ async function requireAuth(req: Request, _res: Response, next: NextFunction): Pr
       email: user.email || null,
       role: user.role,
       clinic_id: user.clinic_id,
+      doctor_id: user.doctor_id ?? null,
       csrf: session.csrf,
       auth_provider: "local",
     };
@@ -274,8 +280,18 @@ function adminOnly(user: Principal): void {
 }
 
 function ownerOrAdmin(user: Principal): void {
-  if (user.role === "receptionist") {
+  if (!["admin", "owner"].includes(user.role)) {
     throw new HttpError(403, "Owner access required");
+  }
+}
+
+function doctorScope(user: Principal): number | null {
+  return user.role === "doctor" && user.doctor_id ? user.doctor_id : null;
+}
+
+function nonDoctorStaff(user: Principal): void {
+  if (user.role === "doctor") {
+    throw new HttpError(403, "Doctors do not have access to this workspace view");
   }
 }
 
@@ -382,6 +398,8 @@ function clinicDict(c: Clinic) {
     enabled: c.enabled,
     template_approved: c.template_approved,
     reminder_buttons_approved: c.reminder_buttons_approved,
+    missed_call_template_approved: Boolean(c.missed_call_template_approved),
+    review_template_approved: Boolean(c.review_template_approved),
     plan: c.plan,
     monthly_fee: c.monthly_fee,
     monthly_limit: c.monthly_limit,
@@ -394,8 +412,8 @@ function clinicDict(c: Clinic) {
     review_requests_enabled: c.review_requests_enabled !== false,
     voice_pack: c.voice_pack || "none",
     voice_minutes_included: c.voice_minutes_included ?? packById(c.voice_pack).minutes,
-    voice_extra_rate: c.voice_extra_rate ?? 15,
-    voice_cost_per_min: c.voice_cost_per_min ?? 6,
+    voice_extra_rate: c.voice_extra_rate ?? 10,
+    voice_cost_per_min: c.voice_cost_per_min ?? 3.9,
     voice_alert_threshold_pct: c.voice_alert_threshold_pct ?? 80,
     booking_mode: c.booking_mode || "slots",
     token_sessions: getTokenSessions(c),
@@ -651,6 +669,7 @@ app.post(
       email: user.email || null,
       role: user.role,
       clinic_id: user.clinic_id,
+      doctor_id: user.doctor_id ?? null,
       mode: APP_MODE,
       auth_provider: "local",
     });
@@ -661,6 +680,9 @@ app.post(
 app.post(
   "/api/auth/register",
   wrap(async (req, res) => {
+    if (APP_MODE === "production" && process.env.ALLOW_PUBLIC_SIGNUP !== "true") {
+      throw new HttpError(403, "Public self-registration is disabled in production; ask an administrator for an account");
+    }
     const ip = req.ip || "unknown";
     db.checkRateLimit(`register:${ip}`, 10, 3600);
     const email = String(req.body?.email || "").trim().toLowerCase();
@@ -825,6 +847,8 @@ app.post(
       enabled: false,
       template_approved: false,
       reminder_buttons_approved: false,
+      missed_call_template_approved: false,
+      review_template_approved: false,
       plan: "Pilot",
       monthly_fee: 4999,
       monthly_limit: 2000,
@@ -887,6 +911,12 @@ app.post(
   wrap(async (req, res) => {
     adminOnly(req.principal!);
     const b = req.body || {};
+    const fee = Math.round(Number(b.fee ?? 500));
+    const monthlyFee = Math.round(Number(b.monthly_fee ?? 4999));
+    const monthlyLimit = Math.round(Number(b.monthly_limit ?? 2000));
+    if (!Number.isFinite(fee) || fee < 0 || fee > 1_000_000 || !Number.isFinite(monthlyFee) || monthlyFee < 0 || !Number.isFinite(monthlyLimit) || monthlyLimit < 1) {
+      throw new HttpError(422, "Valid non-negative integer fee, monthly_fee, and monthly_limit are required");
+    }
     const clinic: Clinic = {
       id: db.nextId("clinics"),
       name: String(b.name || "").trim(),
@@ -894,18 +924,26 @@ app.post(
       phone: String(b.phone || "").trim(),
       address: String(b.address || "").trim(),
       timezone: String(b.timezone || "Asia/Kolkata"),
-      fee: Number(b.fee ?? 500),
+      fee,
       schedule: b.schedule || defaultSchedule(),
       services: Array.isArray(b.services) && b.services.length ? b.services : ["General consultation"],
-      faqs: Array.isArray(b.faqs) ? b.faqs : [],
+      faqs: Array.isArray(b.faqs)
+        ? b.faqs
+            .filter((f: any) => f && typeof f.question === "string" && typeof f.answer === "string")
+            .map((f: any) => ({ question: f.question.trim().slice(0, 300), answer: f.answer.trim().slice(0, 1200) }))
+            .filter((f: any) => f.question && f.answer)
+            .slice(0, 100)
+        : [],
       number_id: b.number_id || null,
       // New clinics start paused: automation is switched on from Go-live setup once it is complete.
       enabled: false,
       template_approved: Boolean(b.template_approved),
       reminder_buttons_approved: Boolean(b.reminder_buttons_approved),
+      missed_call_template_approved: Boolean(b.missed_call_template_approved),
+      review_template_approved: Boolean(b.review_template_approved),
       plan: String(b.plan || "Pilot"),
-      monthly_fee: Number(b.monthly_fee ?? 4999),
-      monthly_limit: Number(b.monthly_limit ?? 2000),
+      monthly_fee: monthlyFee,
+      monthly_limit: monthlyLimit,
       pilot_end: b.pilot_end ?? null,
       followup_hours: 4,
       baseline: null,
@@ -956,15 +994,43 @@ app.put(
       throw new HttpError(409, "Deactivate catalog items above the target plan limits before downgrading");
     }
 
+    const nextFee = b.fee !== undefined ? Number(b.fee) : clinic.fee;
+    if (!Number.isFinite(nextFee) || nextFee < 0 || nextFee > 1_000_000) {
+      throw new HttpError(422, "Consultation fee must be a valid non-negative number");
+    }
     clinic.name = String(b.name ?? clinic.name).trim();
     clinic.doctor = String(b.doctor ?? clinic.doctor).trim();
     clinic.phone = String(b.phone ?? clinic.phone).trim();
     clinic.address = String(b.address ?? clinic.address).trim();
     clinic.timezone = String(b.timezone ?? clinic.timezone);
-    clinic.fee = Number(b.fee ?? clinic.fee);
-    if (b.schedule) clinic.schedule = b.schedule;
-    if (Array.isArray(b.services)) clinic.services = b.services;
-    if (Array.isArray(b.faqs)) clinic.faqs = b.faqs;
+    clinic.fee = Math.round(nextFee);
+    if (b.schedule) {
+      const s = b.schedule;
+      const isTime = (v: unknown) => typeof v === "string" && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(v);
+      const dur = Number(s.duration ?? clinic.schedule.duration);
+      if (!isTime(s.open) || !isTime(s.close) || s.open >= s.close || !Number.isInteger(dur) || dur < 5 || dur > 120) {
+        throw new HttpError(422, "Schedule requires valid HH:MM open/close times and integer duration (5-120 mins)");
+      }
+      clinic.schedule = {
+        open: s.open,
+        close: s.close,
+        duration: dur,
+        closed_days: Array.isArray(s.closed_days) ? s.closed_days.filter((d: any) => Number.isInteger(d) && d >= 0 && d <= 6) : [],
+        breaks: Array.isArray(s.breaks) ? s.breaks.filter((g: any) => g && isTime(g.start) && isTime(g.end) && g.start < g.end) : [],
+        leave_dates: Array.isArray(s.leave_dates) ? s.leave_dates.map((d: any) => String(d).trim()).filter((d: string) => /^\d{4}-\d{2}-\d{2}$/.test(d)).slice(0, 365) : [],
+        walkin_windows: Array.isArray(s.walkin_windows) ? s.walkin_windows.filter((w: any) => w && isTime(w.start) && isTime(w.end) && w.start < w.end) : [],
+      };
+    }
+    if (Array.isArray(b.services)) {
+      clinic.services = b.services.map((s: any) => String(s ?? "").trim().slice(0, 120)).filter(Boolean).slice(0, 100);
+    }
+    if (Array.isArray(b.faqs)) {
+      clinic.faqs = b.faqs
+        .filter((f: any) => f && typeof f.question === "string" && typeof f.answer === "string")
+        .map((f: any) => ({ question: f.question.trim().slice(0, 300), answer: f.answer.trim().slice(0, 1200) }))
+        .filter((f: any) => f.question && f.answer)
+        .slice(0, 100);
+    }
     if (Array.isArray(b.staff_phones)) {
       clinic.staff_phones = b.staff_phones.map((p: any) => String(p).trim()).filter(Boolean).slice(0, 20);
     }
@@ -991,11 +1057,25 @@ app.put(
     if (!b.enabled) clinic.enabled = false;
     clinic.template_approved = Boolean(b.template_approved);
     clinic.reminder_buttons_approved = Boolean(b.reminder_buttons_approved);
+    if (b.missed_call_template_approved !== undefined) {
+      clinic.missed_call_template_approved = Boolean(b.missed_call_template_approved);
+    }
+    if (b.review_template_approved !== undefined) {
+      clinic.review_template_approved = Boolean(b.review_template_approved);
+    }
     if (req.principal!.role === "admin") {
       clinic.number_id = b.number_id || null;
       clinic.plan = targetPlan;
-      clinic.monthly_fee = Number(b.monthly_fee ?? clinic.monthly_fee);
-      clinic.monthly_limit = Number(b.monthly_limit ?? clinic.monthly_limit);
+      if (b.monthly_fee !== undefined) {
+        const mf = Number(b.monthly_fee);
+        if (!Number.isFinite(mf) || mf < 0) throw new HttpError(422, "monthly_fee must be a non-negative number");
+        clinic.monthly_fee = Math.round(mf);
+      }
+      if (b.monthly_limit !== undefined) {
+        const ml = Number(b.monthly_limit);
+        if (!Number.isFinite(ml) || ml < 1) throw new HttpError(422, "monthly_limit must be >= 1");
+        clinic.monthly_limit = Math.round(ml);
+      }
       clinic.pilot_end = b.pilot_end ?? null;
     }
     if (turningOn) {
@@ -1047,6 +1127,7 @@ app.get(
           email: u.email || null,
           role: u.role,
           clinic_id: u.clinic_id,
+          doctor_id: u.doctor_id ?? null,
           active: u.active,
         })),
     );
@@ -1069,8 +1150,15 @@ app.post(
     const username = String(b.username || email || "").trim();
     const password = String(b.password || (isClerkEnabled() ? crypto.randomBytes(24).toString("hex") : ""));
     const role = String(b.role || "receptionist");
-    if (username.length < 3 || password.length < 16 || !["owner", "receptionist"].includes(role)) {
+    if (username.length < 3 || password.length < 16 || !["owner", "receptionist", "doctor"].includes(role)) {
       throw new HttpError(422, "Valid username, 16+ char password, and role are required");
+    }
+    let doctorId: number | null = null;
+    if (role === "doctor" && b.doctor_id !== undefined && b.doctor_id !== null && String(b.doctor_id) !== "") {
+      const parsedDoctorId = intParam(b.doctor_id, "doctor_id");
+      const doc = db.doctors.find((d) => d.id === parsedDoctorId && d.clinic_id === clinicId);
+      if (!doc) throw new HttpError(404, "Doctor not found for this clinic");
+      doctorId = doc.id;
     }
     if (db.users.some((u) => u.username === username || (email && u.email === email))) {
       throw new HttpError(409, "Username or email already exists");
@@ -1081,14 +1169,15 @@ app.post(
       email,
       clerk_user_id: null,
       password_hash: hashPassword(password),
-      role: role as "owner" | "receptionist",
+      role: role as "owner" | "receptionist" | "doctor",
       clinic_id: clinicId,
+      doctor_id: doctorId,
       active: true,
     };
     db.users.push(account);
     db.audit(req.principal!.username, "user.created", account.id, account.clinic_id);
     await persistState();
-    res.json({ id: account.id, username: account.username, email: account.email, role: account.role });
+    res.json({ id: account.id, username: account.username, email: account.email, role: account.role, doctor_id: account.doctor_id });
   }),
 );
 
@@ -1145,7 +1234,9 @@ app.get(
     const clinic = db.clinics.find((c) => c.id === clinicId);
     if (!clinic) throw new HttpError(404, "Clinic not found");
     const { doctors } = ensureCatalog(clinic);
-    res.json(doctors.map((d) => ({ id: d.id, name: d.name, schedule: d.schedule, active: d.active })));
+    const scopedDocId = doctorScope(req.principal!);
+    const visibleDoctors = scopedDocId ? doctors.filter((d) => d.id === scopedDocId) : doctors;
+    res.json(visibleDoctors.map((d) => ({ id: d.id, name: d.name, schedule: d.schedule, active: d.active })));
   }),
 );
 
@@ -1238,12 +1329,17 @@ app.post(
       throw new HttpError(403, `${planName(clinic.plan)} supports up to ${cap} active services`);
     }
     const b = req.body || {};
+    const duration = b.duration !== undefined ? Number(b.duration) : 30;
+    const fee = b.fee !== undefined ? Number(b.fee) : 500;
+    if (!Number.isInteger(duration) || duration < 5 || duration > 240 || !Number.isFinite(fee) || fee < 0 || fee > 1_000_000) {
+      throw new HttpError(422, "Duration (5-240 integer minutes) and non-negative fee are required");
+    }
     const service = {
       id: db.nextId("services"),
       clinic_id: clinicId,
-      name: String(b.name || "").trim(),
-      duration: Number(b.duration || 30),
-      fee: Number(b.fee ?? 500),
+      name: String(b.name || "").trim().slice(0, 120),
+      duration,
+      fee: Math.round(fee),
       active: b.active !== false,
     };
     if (service.name.length < 2) throw new HttpError(422, "Service name is required");
@@ -1278,9 +1374,14 @@ app.put(
         throw new HttpError(403, "Service limit for this plan reached");
       }
     }
-    service.name = String(b.name ?? service.name).trim();
-    service.duration = Number(b.duration ?? service.duration);
-    service.fee = Number(b.fee ?? service.fee);
+    const nextDur = b.duration !== undefined ? Number(b.duration) : service.duration;
+    const nextFee = b.fee !== undefined ? Number(b.fee) : service.fee;
+    if (!Number.isInteger(nextDur) || nextDur < 5 || nextDur > 240 || !Number.isFinite(nextFee) || nextFee < 0 || nextFee > 1_000_000) {
+      throw new HttpError(422, "Duration (5-240 integer minutes) and non-negative fee are required");
+    }
+    service.name = String(b.name ?? service.name).trim().slice(0, 120) || service.name;
+    service.duration = nextDur;
+    service.fee = Math.round(nextFee);
     service.active = active;
     db.audit(req.principal!.username, "service.updated", service.id, clinic.id);
     await persistState();
@@ -1304,7 +1405,7 @@ app.get(
     const clinic = db.clinics.find((c) => c.id === clinicId);
     if (!clinic) throw new HttpError(404, "Clinic not found");
     const day = req.query.day ? parseDateStr(String(req.query.day)).iso : null;
-    const doctorId = req.query.doctor_id ? intParam(req.query.doctor_id, "doctor_id") : null;
+    const doctorId = doctorScope(req.principal!) ?? (req.query.doctor_id ? intParam(req.query.doctor_id, "doctor_id") : null);
     const serviceId = req.query.service_id ? intParam(req.query.service_id, "service_id") : null;
 
     const { doctors, services } = ensureCatalog(clinic);
@@ -1341,7 +1442,7 @@ app.get(
     const clinic = db.clinics.find((c) => c.id === clinicId);
     if (!clinic) throw new HttpError(404, "Clinic not found");
     const day = req.query.day ? parseDateStr(String(req.query.day)).iso : null;
-    const doctorId = req.query.doctor_id ? intParam(req.query.doctor_id, "doctor_id") : null;
+    const doctorId = doctorScope(req.principal!) ?? (req.query.doctor_id ? intParam(req.query.doctor_id, "doctor_id") : null);
     const serviceId = req.query.service_id ? intParam(req.query.service_id, "service_id") : null;
     res.json(dayTimeline(clinic, { targetDate: day, doctorId, serviceId }));
   }),
@@ -1364,7 +1465,7 @@ app.post(
     const label = String(b.name || "").trim() || `${kind} — quick block`;
     const contact = String(b.contact || "").trim().replace(/^\+/, "");
     const starts = asStamp(String(b.scheduled_at), clinic);
-    const doctorId = b.doctor_id ? Number(b.doctor_id) : null;
+    const doctorId = doctorScope(req.principal!) ?? (b.doctor_id ? Number(b.doctor_id) : null);
     const serviceId = b.service_id ? Number(b.service_id) : null;
 
     const a = book(
@@ -1395,8 +1496,9 @@ app.get(
     checkScope(req.principal!, clinicId);
     const clinic = db.clinics.find((c) => c.id === clinicId);
     if (!clinic) throw new HttpError(404, "Clinic not found");
+    const scopedDocId = doctorScope(req.principal!);
     const list = db.appointments
-      .filter((a) => a.clinic_id === clinicId)
+      .filter((a) => a.clinic_id === clinicId && (!scopedDocId || a.doctor_id === scopedDocId))
       .sort((a, b) => b.starts - a.starts)
       .slice(0, 500);
     res.json(list.map((a) => apptDict(a, clinic)));
@@ -1418,9 +1520,12 @@ app.post(
     if (!name || !contact || !b.scheduled_at) {
       throw new HttpError(422, "Name, phone, and appointment slot are required");
     }
-    const thread =
+    let thread =
       db.threads.find((t) => t.clinic_id === clinic.id && t.contact === contact && t.channel === "whatsapp") ||
       null;
+    if (b.consent && !thread && contact.replace(/\D/g, "").length >= 7) {
+      thread = getThread(clinic, contact, name, "whatsapp");
+    }
     if (b.consent && thread && !thread.opted_out) {
       thread.consent = true;
     }
@@ -1434,12 +1539,12 @@ app.post(
         name,
         contact,
         consent: Boolean(b.consent) && !(thread && thread.opted_out),
-        doctorId: b.doctor_id ? Number(b.doctor_id) : null,
+        doctorId: doctorScope(req.principal!) ?? (b.doctor_id ? Number(b.doctor_id) : null),
         serviceId: b.service_id ? Number(b.service_id) : null,
       },
     );
     db.audit(req.principal!.username, "appointment.staff_created", a.id, clinic.id);
-    if (thread && !thread.opted_out) {
+    if (thread && !thread.opted_out && thread.last_inbound >= nowSec() - 86400) {
       const doctor = a.doctor_id ? db.doctors.find((d) => d.id === a.doctor_id) : null;
       const service = a.service_id ? db.services.find((s) => s.id === a.service_id) : null;
       queueReply(
@@ -1464,8 +1569,15 @@ app.patch(
     const a = db.appointments.find((x) => x.id === appointmentId);
     if (!a) throw new HttpError(404, "Appointment not found");
     checkScope(req.principal!, a.clinic_id);
+    const scopedDocId = doctorScope(req.principal!);
+    if (scopedDocId && a.doctor_id !== scopedDocId) {
+      throw new HttpError(403, "You can only update appointments assigned to your doctor profile");
+    }
     const c = db.clinics.find((x) => x.id === a.clinic_id)!;
     const b = req.body || {};
+    if (scopedDocId && b.doctor_id && Number(b.doctor_id) !== scopedDocId) {
+      throw new HttpError(403, "You cannot reassign an appointment to another doctor");
+    }
 
     if (b.status === "confirmed" && a.status !== "confirmed") {
       throw new HttpError(409, "Create a new booking to reactivate a closed appointment");
@@ -1539,6 +1651,7 @@ app.get(
   "/api/threads",
   requireAuth,
   wrap((req, res) => {
+    nonDoctorStaff(req.principal!);
     const clinicId = intParam(req.query.clinic_id, "clinic_id");
     checkScope(req.principal!, clinicId);
     const list = db.threads
@@ -1578,6 +1691,7 @@ app.get(
   "/api/threads/:threadId/messages",
   requireAuth,
   wrap((req, res) => {
+    nonDoctorStaff(req.principal!);
     const t = getScopedThread(intParam(req.params.threadId, "thread_id"), req.principal!);
     const msgs = db.messages
       .filter((m) => m.thread_id === t.id)
@@ -1599,6 +1713,7 @@ app.post(
   "/api/threads/:threadId/takeover",
   requireAuth,
   wrap(async (req, res) => {
+    nonDoctorStaff(req.principal!);
     const t = getScopedThread(intParam(req.params.threadId, "thread_id"), req.principal!);
     takeover(t, "Staff handling conversation", req.principal!.username);
     await persistState();
@@ -1610,6 +1725,7 @@ app.post(
   "/api/threads/:threadId/resume",
   requireAuth,
   wrap(async (req, res) => {
+    nonDoctorStaff(req.principal!);
     const t = getScopedThread(intParam(req.params.threadId, "thread_id"), req.principal!);
     t.mode = "bot";
     t.state = {};
@@ -1625,6 +1741,7 @@ app.post(
   "/api/threads/:threadId/reply",
   requireAuth,
   wrap(async (req, res) => {
+    nonDoctorStaff(req.principal!);
     const t = getScopedThread(intParam(req.params.threadId, "thread_id"), req.principal!);
     const text = String(req.body?.text || "").trim();
     if (!text) throw new HttpError(422, "Reply text required");
@@ -1651,8 +1768,15 @@ app.delete(
     const cid = t.clinic_id;
     const contact = t.contact;
     const phone = /^[+\d\s().-]+$/.test(contact) ? contact.replace(/\D/g, "") : "";
-    const sameContact = (value: unknown) => typeof value === "string" &&
-      (value === contact || (phone && /^[+\d\s().-]+$/.test(value) && phone === value.replace(/\D/g, "")));
+    const inPhoneKey = (digits: string) => (digits.length === 12 && digits.startsWith("91") ? digits.slice(2) : digits);
+    const sameContact = (value: unknown) => {
+      if (typeof value !== "string") return false;
+      if (value === contact) return true;
+      if (!phone || !/^[+\d\s().-]+$/.test(value)) return false;
+      const vDigits = value.replace(/\D/g, "");
+      if (!vDigits) return false;
+      return phone === vDigits || (phone.length >= 10 && vDigits.length >= 10 && inPhoneKey(phone) === inPhoneKey(vDigits));
+    };
     const tids = new Set(db.threads.filter((x) => x.clinic_id === cid && sameContact(x.contact)).map((x) => x.id));
     const forPatient = (x: { clinic_id: number; contact: string; thread_id?: number | null }) =>
       x.clinic_id === cid && (sameContact(x.contact) || (x.thread_id != null && tids.has(x.thread_id)));
@@ -1662,6 +1786,7 @@ app.delete(
     const enquiryIds = new Set(enquiries.map((e) => e.id));
     for (const a of appointments) {
       cancelReminders(a);
+      if (a.status === "confirmed") a.status = "cancelled";
       a.name = "Deleted patient";
       a.contact = "deleted";
       a.thread_id = null;
@@ -1699,6 +1824,7 @@ app.get(
   "/api/enquiries",
   requireAuth,
   wrap((req, res) => {
+    nonDoctorStaff(req.principal!);
     const clinicId = intParam(req.query.clinic_id, "clinic_id");
     checkScope(req.principal!, clinicId);
     if (!db.clinics.some((c) => c.id === clinicId)) throw new HttpError(404, "Clinic not found");
@@ -1707,7 +1833,8 @@ app.get(
     const assignedTo = req.query.assigned_to ? String(req.query.assigned_to) : null;
     const overdue = String(req.query.overdue || "") === "true";
     const q = req.query.q ? String(req.query.q).trim().toLowerCase() : "";
-    const limit = Math.max(1, Math.min(Number(req.query.limit || 200), 500));
+    const rawLimit = Number(req.query.limit ?? 200);
+    const limit = Math.max(1, Math.min(Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 200, 500));
 
     if (status && !(STATUSES as readonly string[]).includes(status)) {
       throw new HttpError(422, "Unknown status");
@@ -1757,13 +1884,14 @@ app.post(
   "/api/enquiries",
   requireAuth,
   wrap(async (req, res) => {
+    nonDoctorStaff(req.principal!);
     const b = req.body || {};
     const clinicId = intParam(b.clinic_id, "clinic_id");
     checkScope(req.principal!, clinicId);
     const clinic = db.clinics.find((c) => c.id === clinicId);
     if (!clinic) throw new HttpError(404, "Clinic not found");
-    const name = String(b.name || "").trim();
-    const contact = String(b.contact || "").trim();
+    const name = String(b.name || "").trim().slice(0, 120);
+    const contact = String(b.contact || "").trim().replace(/^\+/, "").slice(0, 40);
     const source = String(b.source || "phone");
     if (!name || !contact || !(SOURCES as readonly string[]).includes(source)) {
       throw new HttpError(422, "Name, phone, and valid source are required");
@@ -1774,8 +1902,8 @@ app.post(
         name,
         contact,
         source: source as "whatsapp" | "website" | "phone" | "walk_in",
-        service_interest: String(b.service_interest || "").trim(),
-        note: String(b.note || "").trim(),
+        service_interest: String(b.service_interest || "").trim().slice(0, 300),
+        note: String(b.note || "").trim().slice(0, 2000),
       },
       req.principal!.username,
     );
@@ -1794,6 +1922,7 @@ app.patch(
   "/api/enquiries/:enquiryId",
   requireAuth,
   wrap(async (req, res) => {
+    nonDoctorStaff(req.principal!);
     const enquiryId = intParam(req.params.enquiryId, "enquiry_id");
     const e = db.enquiries.find((x) => x.id === enquiryId);
     if (!e) throw new HttpError(404, "Enquiry not found");
@@ -1808,7 +1937,7 @@ app.patch(
           (u) =>
             u.username === b.assigned_to &&
             u.active &&
-            (u.clinic_id === e.clinic_id || u.role === "admin"),
+            u.clinic_id === e.clinic_id,
         );
         if (!assignee) throw new HttpError(422, "Assign to an active user of this clinic");
       }
@@ -1816,7 +1945,7 @@ app.patch(
       e.assigned_to = b.assigned_to;
     }
     if (b.service_interest !== undefined && b.service_interest !== null) {
-      e.service_interest = String(b.service_interest);
+      e.service_interest = String(b.service_interest).trim().slice(0, 300);
     }
     if (b.status && b.status !== e.status) {
       if (b.status === "booked") {
@@ -1834,11 +1963,15 @@ app.patch(
       }
     }
     if ("next_followup" in b) {
-      e.next_followup = ["booked", "lost"].includes(e.status)
-        ? null
-        : b.next_followup === null
-          ? null
-          : Number(b.next_followup);
+      if (["booked", "lost"].includes(e.status) || b.next_followup === null || b.next_followup === "") {
+        e.next_followup = null;
+      } else {
+        const ts = Number(b.next_followup);
+        if (!Number.isInteger(ts) || ts < 0) {
+          throw new HttpError(422, "next_followup must be a whole unix timestamp");
+        }
+        e.next_followup = ts;
+      }
     }
     e.last_activity = now;
     db.audit(actor, "enquiry.updated", e.id, e.clinic_id);
@@ -1851,11 +1984,12 @@ app.post(
   "/api/enquiries/:enquiryId/notes",
   requireAuth,
   wrap(async (req, res) => {
+    nonDoctorStaff(req.principal!);
     const enquiryId = intParam(req.params.enquiryId, "enquiry_id");
     const e = db.enquiries.find((x) => x.id === enquiryId);
     if (!e) throw new HttpError(404, "Enquiry not found");
     checkScope(req.principal!, e.clinic_id);
-    const text = String(req.body?.text || "").trim();
+    const text = String(req.body?.text || "").trim().slice(0, 2000);
     if (!text) throw new HttpError(422, "Note text is required");
     addEvent(e, "note", text, req.principal!.username);
     e.last_activity = nowSec();
@@ -1869,6 +2003,7 @@ app.get(
   "/api/followups",
   requireAuth,
   wrap((req, res) => {
+    nonDoctorStaff(req.principal!);
     const clinicId = intParam(req.query.clinic_id, "clinic_id");
     checkScope(req.principal!, clinicId);
     const clinic = db.clinics.find((c) => c.id === clinicId);
@@ -1881,18 +2016,26 @@ app.post(
   "/api/enquiries/:enquiryId/followup",
   requireAuth,
   wrap(async (req, res) => {
+    nonDoctorStaff(req.principal!);
     const enquiryId = intParam(req.params.enquiryId, "enquiry_id");
     const e = db.enquiries.find((x) => x.id === enquiryId);
     if (!e) throw new HttpError(404, "Enquiry not found");
     checkScope(req.principal!, e.clinic_id);
     const clinic = db.clinics.find((c) => c.id === e.clinic_id)!;
     const b = req.body || {};
+    const days =
+      b.next_in_days !== undefined && b.next_in_days !== null && b.next_in_days !== ""
+        ? Number(b.next_in_days)
+        : null;
+    if (days !== null && (!Number.isInteger(days) || days < 1 || days > 3650)) {
+      throw new HttpError(422, "next_in_days must be a whole number between 1 and 3650");
+    }
     applyFollowup(
       clinic,
       e,
       String(b.outcome || ""),
-      b.next_in_days !== undefined && b.next_in_days !== null ? Number(b.next_in_days) : null,
-      String(b.note || "").trim(),
+      days,
+      String(b.note || "").trim().slice(0, 2000),
       req.principal!.username,
     );
     await persistState();
@@ -1925,6 +2068,7 @@ app.get(
   "/api/waitlist",
   requireAuth,
   wrap((req, res) => {
+    ownerOrAdmin(req.principal!);
     const clinicId = intParam(req.query.clinic_id, "clinic_id");
     checkScope(req.principal!, clinicId);
     const clinic = db.clinics.find((c) => c.id === clinicId);
@@ -1960,17 +2104,28 @@ app.post(
   "/api/waitlist/:entryId/cancel",
   requireAuth,
   wrap(async (req, res) => {
+    ownerOrAdmin(req.principal!);
     const entryId = intParam(req.params.entryId, "entry_id");
     const entry = db.waitlist.find((e) => e.id === entryId);
     if (!entry) throw new HttpError(404, "Waitlist entry not found");
     checkScope(req.principal!, entry.clinic_id);
     const clinic = db.clinics.find((c) => c.id === entry.clinic_id)!;
+    if (!limitsFor(clinic).waitlist) {
+      throw new HttpError(403, "Waitlist is available on the Growth plan");
+    }
+    if (!["waiting", "offered"].includes(entry.status)) {
+      throw new HttpError(409, `Cannot cancel a waitlist entry that is already ${entry.status}`);
+    }
     const released =
       entry.status === "offered" && entry.offered_starts
         ? ([entry.offered_starts, entry.offered_doctor_id, entry.offered_service_id] as const)
         : null;
     entry.status = "cancelled";
     entry.expires = null;
+    const th = db.threads.find((t) => t.id === entry.thread_id);
+    if (th && th.state?.waitlist_id === entry.id) {
+      th.state = {};
+    }
     db.audit(req.principal!.username, "waitlist.cancelled", entry.id, clinic.id);
     if (released) {
       offerWaitlistForSlot(clinic, released[0], released[1], released[2]);
@@ -1988,16 +2143,17 @@ app.post(
     if (APP_MODE === "production") {
       throw new HttpError(404, "Demo disabled in production");
     }
+    nonDoctorStaff(req.principal!);
     const b = req.body || {};
     const clinicId = intParam(b.clinic_id, "clinic_id");
     checkScope(req.principal!, clinicId);
     const clinic = db.clinics.find((c) => c.id === clinicId);
     if (!clinic) throw new HttpError(404, "Clinic not found");
-    const contact = String(b.contact || "").trim();
-    const name = String(b.name || "Demo patient").trim();
-    const text = String(b.text || "").trim();
+    const contact = String(b.contact || "").trim().slice(0, 40);
+    const name = String(b.name || "Demo patient").trim().slice(0, 120) || "Demo patient";
+    const text = String(b.text || "").trim().slice(0, 4000);
     if (!contact || !text) throw new HttpError(422, "Contact and message text are required");
-    const { thread, reply } = inbound(clinic, contact, name, text, crypto.randomUUID(), { channel: "demo" });
+    const { thread, reply } = await inboundAsync(clinic, contact, name, text, crypto.randomUUID(), { channel: "demo" });
     await persistState();
     res.json({ thread_id: thread.id, reply, mode: thread.mode, state: thread.state });
   }),
@@ -2066,8 +2222,6 @@ app.post(
       return res.json({ ok: true, accepted: 0 });
     }
     if (db.deliveries.has(deliveryKey)) {
-      // A previous request may have queued the delivery in memory and then failed to save it.
-      await persistState();
       return res.json({ ok: true, duplicate: true });
     }
     for (const r of eligible) {
@@ -2118,8 +2272,17 @@ app.post(
     }
 
     db.deliveries.add(deliveryKey);
+    if (db.deliveries.size > 50_000) {
+      let toDrop = db.deliveries.size - 40_000;
+      for (const k of db.deliveries) {
+        if (toDrop-- <= 0) break;
+        db.deliveries.delete(k);
+      }
+    }
     await persistState();
-    void runWorkerTick();
+    if (eligible.length > 0) {
+      void runWorkerTick();
+    }
     res.json({ ok: true, accepted: eligible.length });
   }),
 );
@@ -2129,6 +2292,7 @@ app.get(
   "/api/jobs",
   requireAuth,
   wrap((req, res) => {
+    nonDoctorStaff(req.principal!);
     const clinicId = intParam(req.query.clinic_id, "clinic_id");
     checkScope(req.principal!, clinicId);
     res.json(
@@ -2144,6 +2308,7 @@ app.get(
           due: j.due,
           error: j.error,
           thread_id: j.thread_id,
+          appointment_id: j.appointment_id,
         })),
     );
   }),
@@ -2153,6 +2318,7 @@ app.post(
   "/api/jobs/:jobId/retry",
   requireAuth,
   wrap(async (req, res) => {
+    nonDoctorStaff(req.principal!);
     const jobId = intParam(req.params.jobId, "job_id");
     const job = db.jobs.find((j) => j.id === jobId);
     if (!job) throw new HttpError(404, "Job not found");
@@ -2170,6 +2336,10 @@ app.post(
     job.due = nowSec();
     job.attempts = 0;
     job.error = "";
+    if (job.message_id) {
+      const m = db.messages.find((x) => x.id === job.message_id);
+      if (m) m.status = "queued";
+    }
     db.audit(req.principal!.username, "job.retry", job.id, job.clinic_id);
     await persistState();
     void runWorkerTick();
@@ -2182,6 +2352,7 @@ app.get(
   "/api/reports",
   requireAuth,
   wrap((req, res) => {
+    nonDoctorStaff(req.principal!);
     const clinicId = intParam(req.query.clinic_id, "clinic_id");
     checkScope(req.principal!, clinicId);
     const c = db.clinics.find((x) => x.id === clinicId);
@@ -2194,7 +2365,7 @@ app.get(
     const usage = db.jobs.filter(
       (j) =>
         j.clinic_id === clinicId &&
-        ["outbound", "reminder"].includes(j.kind) &&
+        ["outbound", "reminder", "missed_call", "review", "recall"].includes(j.kind) &&
         ["accepted", "sent", "delivered", "read", "uncertain"].includes(j.status) &&
         j.created >= monthStart,
     ).length;
@@ -2222,6 +2393,7 @@ app.get(
   "/api/reports/performance",
   requireAuth,
   wrap((req, res) => {
+    ownerOrAdmin(req.principal!);
     const clinicId = intParam(req.query.clinic_id, "clinic_id");
     checkScope(req.principal!, clinicId);
     const c = db.clinics.find((x) => x.id === clinicId);
@@ -2238,6 +2410,7 @@ app.get(
   "/api/reports/export",
   requireAuth,
   wrap((req, res) => {
+    ownerOrAdmin(req.principal!);
     const clinicId = intParam(req.query.clinic_id, "clinic_id");
     checkScope(req.principal!, clinicId);
     const c = db.clinics.find((x) => x.id === clinicId);
@@ -2263,10 +2436,18 @@ app.put(
     const c = db.clinics.find((x) => x.id === clinicId);
     if (!c) throw new HttpError(404, "Clinic not found");
     const b = req.body || {};
+    const parseOptNum = (v: unknown, max: number, label: string) => {
+      if (v === undefined || v === null || v === "") return null;
+      const n = Number(v);
+      if (!Number.isFinite(n) || n < 0 || n > max) {
+        throw new HttpError(422, `${label} must be between 0 and ${max}`);
+      }
+      return n;
+    };
     c.baseline = {
-      enquiries_per_week: b.enquiries_per_week ?? null,
-      bookings_per_week: b.bookings_per_week ?? null,
-      no_show_percent: b.no_show_percent ?? null,
+      enquiries_per_week: parseOptNum(b.enquiries_per_week, 100_000, "enquiries_per_week"),
+      bookings_per_week: parseOptNum(b.bookings_per_week, 100_000, "bookings_per_week"),
+      no_show_percent: parseOptNum(b.no_show_percent, 100, "no_show_percent"),
       set_on: nowSec(),
     };
     db.audit(req.principal!.username, "clinic.baseline_set", c.id, c.id);
@@ -2280,6 +2461,7 @@ app.get(
   "/api/clinics/:clinicId/readiness",
   requireAuth,
   wrap((req, res) => {
+    ownerOrAdmin(req.principal!);
     const clinicId = intParam(req.params.clinicId, "clinic_id");
     checkScope(req.principal!, clinicId);
     const c = db.clinics.find((x) => x.id === clinicId);
@@ -2344,6 +2526,27 @@ app.post(
   }),
 );
 
+app.post(
+  "/api/clinics/:clinicId/knowledge/draft",
+  requireAuth,
+  wrap(async (req, res) => {
+    ownerOrAdmin(req.principal!);
+    const clinicId = intParam(req.params.clinicId, "clinic_id");
+    checkScope(req.principal!, clinicId);
+    const clinic = db.clinics.find((c) => c.id === clinicId);
+    if (!clinic) throw new HttpError(404, "Clinic not found");
+    db.checkRateLimit(`knowledge-draft:${clinicId}`, 20, 3600);
+    const rawText = String(req.body?.text || "").trim();
+    if (rawText.length < 10 || rawText.length > 8000) {
+      throw new HttpError(422, "Paste between 10 and 8,000 characters of clinic notes");
+    }
+    const result = await draftFaqsFromKnowledge(clinic, rawText);
+    db.audit(req.principal!.username, "clinic.knowledge_drafted", `${result.drafts.length} (${result.source})`, clinicId);
+    await persistState();
+    res.json(result);
+  }),
+);
+
 // Vertical Service Presets (1-click specialty catalogs)
 app.get(
   "/api/vertical-presets",
@@ -2383,6 +2586,7 @@ app.get(
   "/api/reviews",
   requireAuth,
   wrap((req, res) => {
+    ownerOrAdmin(req.principal!);
     const clinicId = intParam(req.query.clinic_id, "clinic_id");
     checkScope(req.principal!, clinicId);
     const clinic = db.clinics.find((c) => c.id === clinicId);
@@ -2405,7 +2609,7 @@ app.get(
         happy_links_sent: items.filter((r) => r.status === "happy_link_sent").length,
         escalated: items.filter((r) => r.status === "escalated").length,
       },
-      items,
+      items: items.slice(0, 500),
     });
   }),
 );
@@ -2430,14 +2634,16 @@ app.post(
   }),
 );
 
-function verifyVoiceBearer(req: Request): void {
-  if (!VOICE_TOOL_KEY) {
+function verifyVoiceBearer(req: Request, clinicId?: number | null): void {
+  const clinicKey = clinicId ? (process.env[`VOICE_TOOL_KEY_${clinicId}`] || "").trim() : "";
+  const expectedKey = clinicKey || VOICE_TOOL_KEY;
+  if (!expectedKey) {
     throw new HttpError(503, "Voice tool API key is not configured on this server");
   }
   const authHeader = String(req.headers.authorization || "");
-  const presented = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+  const presented = /^Bearer\s+/i.test(authHeader) ? authHeader.slice(authHeader.indexOf(" ") + 1).trim() : "";
   const a = Buffer.from(presented, "utf8");
-  const b = Buffer.from(VOICE_TOOL_KEY, "utf8");
+  const b = Buffer.from(expectedKey, "utf8");
   if (!presented || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
     throw new HttpError(401, "Invalid voice tool authorization key");
   }
@@ -2447,13 +2653,18 @@ function verifyVoiceBearer(req: Request): void {
 app.post(
   "/api/voice/tools",
   wrap(async (req, res) => {
-    verifyVoiceBearer(req);
-
+    db.checkRateLimit(`voice-tools:${req.ip || "unknown"}`, 120, 60);
     const body = req.body || {};
+    const hintClinicId = Number.isInteger(Number(body.clinic_id)) && Number(body.clinic_id) > 0 ? Number(body.clinic_id) : null;
+    verifyVoiceBearer(req, hintClinicId);
+
     const action = String(body.action || "").trim().toLowerCase();
     const clinicId = intParam(body.clinic_id, "clinic_id");
     const clinic = db.clinics.find((c) => c.id === clinicId);
     if (!clinic) throw new HttpError(404, "Clinic not found");
+    if (clinic.pilot_end && clinic.pilot_end <= nowSec()) {
+      throw new HttpError(403, "Clinic plan has expired");
+    }
     const catalog = ensureCatalog(clinic);
 
     if (action === "info") {
@@ -2619,12 +2830,181 @@ app.post(
   }),
 );
 
+function handleMissedCall(
+  clinic: Clinic,
+  body: Record<string, any>,
+  channel: "whatsapp" | "demo",
+  actor: string,
+) {
+  const rawContact = body.caller_phone ?? body.phone ?? body.from ?? body.contact ?? "";
+  const contact = String(rawContact).replace(/\D/g, "").slice(0, 20);
+  if (contact.length < 7) {
+    throw new HttpError(422, "Valid caller phone number is required");
+  }
+  const name = String(body.caller_name || body.name || "Missed Caller").trim().slice(0, 120) || "Missed Caller";
+  const rawProv = String(body.provider || "").trim().slice(0, 40);
+  const provider = channel === "demo" ? "demo" : rawProv && rawProv !== "demo" ? rawProv : "telephony";
+  const contactTag = crypto.createHash("sha256").update(contact).digest("hex").slice(0, 8);
+  const callId =
+    String(body.call_id || body.CallSid || body.id || "").trim().slice(0, 120) ||
+    `missed-${clinic.id}-${contactTag}-${nowSec()}`;
+
+  const jobKey = `missed:${clinic.id}:${callId}`;
+  const existingCall = db.voice_calls.find((v) => v.clinic_id === clinic.id && v.call_id === callId);
+  if (existingCall || db.jobs.some((j) => j.key === jobKey)) {
+    const existingEnquiry = db.enquiries.find(
+      (e) => e.clinic_id === clinic.id && e.thread_id === existingCall?.thread_id,
+    );
+    return {
+      ok: true,
+      duplicate: true,
+      call_id: callId,
+      thread_id: existingCall?.thread_id ?? null,
+      enquiry_id: existingEnquiry?.id ?? null,
+      whatsapp_status: "duplicate",
+    };
+  }
+
+  const now = nowSec();
+  const thread = getThread(clinic, contact, name, channel);
+  if (name !== "Missed Caller" && (!thread.name || thread.name === thread.contact || thread.name === "Patient")) {
+    thread.name = name;
+  }
+  thread.updated = now;
+
+  const summary = `Missed call from ${thread.name} (${contact}) via ${provider}.`;
+  db.messages.push({
+    id: db.nextId("messages"),
+    thread_id: thread.id,
+    direction: "in",
+    text: `[Missed Call · ${callId}] ${summary}`,
+    provider_id: jobKey,
+    status: "received",
+    created: now,
+  });
+
+  const normalizedCall = normalizeVoiceWebhookPayload({
+    clinic_id: clinic.id,
+    call_id: callId,
+    direction: "inbound",
+    provider,
+    caller_name: thread.name,
+    contact,
+    duration_seconds: 0,
+    outcome: "missed",
+    summary,
+    started_at: now,
+    ended_at: now,
+  });
+  const recorded = recordVoiceCall(clinic, normalizedCall);
+  recorded.call.thread_id = thread.id;
+
+  let enquiryId: number | null = null;
+  if (channel !== "demo") {
+    const { enquiry } = createManualEnquiry(
+      clinic,
+      {
+        name: thread.name,
+        contact,
+        source: "phone",
+        service_interest: "Missed call — auto WhatsApp follow-up",
+        note: summary,
+      },
+      actor,
+    );
+    enquiry.thread_id = thread.id;
+    enquiryId = enquiry.id;
+    recorded.call.enquiry_id = enquiry.id;
+  }
+
+  let whatsappStatus: "queued" | "demo" | "opted_out" | "paused" = "paused";
+  const replyText = `Sorry we missed your call at ${clinic.name}. Reply BOOK to see open slots, or message us your question here.`;
+  if (thread.opted_out) {
+    whatsappStatus = "opted_out";
+  } else if (!clinic.enabled) {
+    whatsappStatus = "paused";
+    thread.attention = "Missed call received while automation is paused";
+  } else if (channel === "demo") {
+    queueReply(clinic, thread, replyText, jobKey, "bot");
+    whatsappStatus = "demo";
+  } else {
+    queueTemplateJob(clinic, thread, "missed_call", replyText, jobKey, {
+      patient_name: thread.name,
+      call_id: callId,
+    });
+    whatsappStatus = "queued";
+  }
+
+  db.audit(actor, "missed_call.received", callId, clinic.id);
+  return {
+    ok: true,
+    duplicate: false,
+    call_id: callId,
+    thread_id: thread.id,
+    enquiry_id: enquiryId,
+    whatsapp_status: whatsappStatus,
+    reply_preview: whatsappStatus === "demo" || whatsappStatus === "queued" ? replyText : null,
+  };
+}
+
+// Missed-Call -> Auto-WhatsApp Webhook (Exotel / MyOperator / Plivo / Twilio / Android forwarder)
+app.post(
+  "/api/webhooks/missed-call/:clinicId",
+  wrap(async (req, res) => {
+    db.checkRateLimit(`missed-call:${req.ip || "unknown"}`, 120, 60);
+    const rawClinicId = Number(req.params.clinicId);
+    const hintClinicId = Number.isInteger(rawClinicId) && rawClinicId > 0 ? rawClinicId : null;
+    const sig = String(req.headers["x-webhook-signature"] || "");
+    if (sig) {
+      const raw = req.rawBody || Buffer.from(JSON.stringify(req.body || {}), "utf8");
+      if (!verifyKapsoSignature(raw, sig)) {
+        throw new HttpError(401, "Invalid missed-call webhook signature");
+      }
+    } else {
+      verifyVoiceBearer(req, hintClinicId);
+    }
+    const clinicId = intParam(req.params.clinicId, "clinic_id");
+    const clinic = db.clinics.find((c) => c.id === clinicId);
+    if (!clinic) throw new HttpError(404, "Clinic not found");
+    const result = handleMissedCall(clinic, req.body || {}, "whatsapp", "missed_call_webhook");
+    await persistState();
+    void runWorkerTick();
+    res.status(result.duplicate ? 200 : 201).json(result);
+  }),
+);
+
+// Demo-only missed-call simulator so clinics can test the missed-call -> WhatsApp flow in Try the demo
+app.post(
+  "/api/clinics/:clinicId/missed-call/simulate",
+  requireAuth,
+  wrap(async (req, res) => {
+    if (APP_MODE === "production") {
+      throw new HttpError(404, "Missed-call simulation is disabled in production");
+    }
+    ownerOrAdmin(req.principal!);
+    const clinicId = intParam(req.params.clinicId, "clinic_id");
+    checkScope(req.principal!, clinicId);
+    const clinic = db.clinics.find((c) => c.id === clinicId);
+    if (!clinic) throw new HttpError(404, "Clinic not found");
+    const result = handleMissedCall(clinic, req.body || {}, "demo", req.principal!.username);
+    await persistState();
+    res.status(result.duplicate ? 200 : 201).json(result);
+  }),
+);
+
 // Voice Call-Ended Metering Webhook (Vapi end-of-call-report, Bolna, Plivo, Retell)
 app.post(
   "/api/voice/webhook",
   wrap(async (req, res) => {
-    verifyVoiceBearer(req);
-    const normalized = normalizeVoiceWebhookPayload(req.body || {});
+    db.checkRateLimit(`voice-webhook:${req.ip || "unknown"}`, 120, 60);
+    const rawBody = req.body || {};
+    const rawCid = Number(rawBody.clinic_id ?? rawBody?.message?.call?.metadata?.clinic_id ?? rawBody?.metadata?.clinic_id);
+    const hintClinicId = Number.isInteger(rawCid) && rawCid > 0 ? rawCid : null;
+    verifyVoiceBearer(req, hintClinicId);
+    const normalized = normalizeVoiceWebhookPayload(rawBody);
+    if (normalized.provider === "demo") {
+      normalized.provider = "telephony";
+    }
     const clinic = db.clinics.find((c) => c.id === normalized.clinic_id);
     if (!clinic) throw new HttpError(404, "Clinic not found");
     const result = recordVoiceCall(clinic, normalized);
@@ -2638,6 +3018,7 @@ app.get(
   "/api/voice/calls",
   requireAuth,
   wrap((req, res) => {
+    ownerOrAdmin(req.principal!);
     const clinicId = intParam(req.query.clinic_id, "clinic_id");
     checkScope(req.principal!, clinicId);
     const clinic = db.clinics.find((c) => c.id === clinicId);
@@ -2670,23 +3051,37 @@ app.put(
       throw new HttpError(422, "Invalid voice_pack; choose none, starter_100, growth_300, or pro_500");
     }
     clinic.voice_pack = spec.id;
-    clinic.voice_minutes_included =
-      b.voice_minutes_included !== undefined && req.principal!.role === "admin"
-        ? Math.max(0, Math.min(100000, Math.round(Number(b.voice_minutes_included))))
-        : spec.minutes;
+    if (b.voice_minutes_included !== undefined && req.principal!.role === "admin") {
+      const mins = Number(b.voice_minutes_included);
+      if (!Number.isFinite(mins) || mins < 0 || mins > 100_000) {
+        throw new HttpError(422, "voice_minutes_included must be between 0 and 100,000");
+      }
+      clinic.voice_minutes_included = Math.round(mins);
+    } else {
+      clinic.voice_minutes_included = spec.minutes;
+    }
     if (b.voice_extra_rate !== undefined && req.principal!.role === "admin") {
-      clinic.voice_extra_rate = Math.max(0, Math.min(500, Number(b.voice_extra_rate)));
+      const rate = Number(b.voice_extra_rate);
+      if (!Number.isFinite(rate) || rate < 0 || rate > 500) {
+        throw new HttpError(422, "voice_extra_rate must be between 0 and 500");
+      }
+      clinic.voice_extra_rate = rate;
     } else if (clinic.voice_extra_rate === undefined) {
       clinic.voice_extra_rate = spec.extra_rate;
     }
     if (b.voice_cost_per_min !== undefined && req.principal!.role === "admin") {
-      clinic.voice_cost_per_min = Math.max(0, Math.min(500, Number(b.voice_cost_per_min)));
+      const cost = Number(b.voice_cost_per_min);
+      if (!Number.isFinite(cost) || cost < 0 || cost > 500) {
+        throw new HttpError(422, "voice_cost_per_min must be between 0 and 500");
+      }
+      clinic.voice_cost_per_min = cost;
     }
     if (b.voice_alert_threshold_pct !== undefined) {
-      clinic.voice_alert_threshold_pct = Math.max(
-        50,
-        Math.min(99, Math.round(Number(b.voice_alert_threshold_pct))),
-      );
+      const pct = Number(b.voice_alert_threshold_pct);
+      if (!Number.isFinite(pct) || pct < 50 || pct > 99) {
+        throw new HttpError(422, "voice_alert_threshold_pct must be between 50 and 99");
+      }
+      clinic.voice_alert_threshold_pct = Math.round(pct);
     }
     db.audit(req.principal!.username, "clinic.voice_pack_updated", `${spec.id} (${clinic.voice_minutes_included}m)`, clinicId);
     await persistState();
@@ -2778,7 +3173,7 @@ app.get(
     db.checkRateLimit(`widget-info:${ip}`, 120, 300);
     const clinicId = intParam(req.params.clinicId, "clinic_id");
     const clinic = db.clinics.find((c) => c.id === clinicId);
-    if (!clinic || clinic.widget_enabled === false) {
+    if (!clinic || clinic.widget_enabled === false || (clinic.pilot_end && clinic.pilot_end <= nowSec())) {
       throw new HttpError(404, "Widget is not available for this clinic");
     }
     const { services } = ensureCatalog(clinic);
@@ -2811,13 +3206,13 @@ app.get(
 
 app.post(
   "/api/public/widget/:clinicId/ask",
-  wrap((req, res) => {
+  wrap(async (req, res) => {
     setWidgetCors(res);
     const ip = req.ip || "unknown";
     db.checkRateLimit(`widget-ask:${ip}`, 30, 300);
     const clinicId = intParam(req.params.clinicId, "clinic_id");
     const clinic = db.clinics.find((c) => c.id === clinicId);
-    if (!clinic || clinic.widget_enabled === false) {
+    if (!clinic || clinic.widget_enabled === false || (clinic.pilot_end && clinic.pilot_end <= nowSec())) {
       throw new HttpError(404, "Widget is not available for this clinic");
     }
     const question = String(req.body?.question || "").trim();
@@ -2825,7 +3220,7 @@ app.post(
       throw new HttpError(422, "Enter a question between 1 and 400 characters");
     }
     ensureCatalog(clinic);
-    const result = answerPublicClinicQuestion(clinic, question);
+    const result = await answerPublicClinicQuestionAsync(clinic, question);
     res.json(result);
   }),
 );
@@ -2838,7 +3233,7 @@ app.post(
     db.checkRateLimit(`widget-lead:${ip}`, 10, 300);
     const clinicId = intParam(req.params.clinicId, "clinic_id");
     const clinic = db.clinics.find((c) => c.id === clinicId);
-    if (!clinic || clinic.widget_enabled === false) {
+    if (!clinic || clinic.widget_enabled === false || (clinic.pilot_end && clinic.pilot_end <= nowSec())) {
       throw new HttpError(404, "Widget is not available for this clinic");
     }
     const b = req.body || {};
@@ -2881,13 +3276,15 @@ app.get(
   "/api/recalls/candidates",
   requireAuth,
   wrap((req, res) => {
+    ownerOrAdmin(req.principal!);
     const clinicId = intParam(req.query.clinic_id, "clinic_id");
     checkScope(req.principal!, clinicId);
     const clinic = db.clinics.find((c) => c.id === clinicId);
     if (!clinic) throw new HttpError(404, "Clinic not found");
     const rawKind = String(req.query.kind || "six_month_checkup");
-    const kind = (rawKind in RECALL_TEMPLATES ? rawKind : "six_month_checkup") as keyof typeof RECALL_TEMPLATES;
-    const daysParam = req.query.days !== undefined && req.query.days !== "" ? Number(req.query.days) : null;
+    const kind = (Object.hasOwn(RECALL_TEMPLATES, rawKind) ? rawKind : "six_month_checkup") as keyof typeof RECALL_TEMPLATES;
+    const rawDays = req.query.days !== undefined && req.query.days !== "" ? Number(req.query.days) : null;
+    const daysParam = rawDays !== null && Number.isFinite(rawDays) ? rawDays : null;
     const candidates = findRecallCandidates(clinic, kind, daysParam);
     res.json({
       kind,
@@ -2919,6 +3316,7 @@ app.get(
   "/api/recalls/campaigns",
   requireAuth,
   wrap((req, res) => {
+    ownerOrAdmin(req.principal!);
     const clinicId = intParam(req.query.clinic_id, "clinic_id");
     checkScope(req.principal!, clinicId);
     const campaigns = db.recall_campaigns
@@ -2940,14 +3338,17 @@ app.post(
     const clinic = db.clinics.find((c) => c.id === clinicId);
     if (!clinic) throw new HttpError(404, "Clinic not found");
     const rawKind = String(b.kind || "six_month_checkup");
-    const kind = (rawKind in RECALL_TEMPLATES ? rawKind : "six_month_checkup") as keyof typeof RECALL_TEMPLATES;
-    const days = b.days !== undefined && b.days !== "" && b.days !== null ? Number(b.days) : null;
+    const kind = (Object.hasOwn(RECALL_TEMPLATES, rawKind) ? rawKind : "six_month_checkup") as keyof typeof RECALL_TEMPLATES;
+    const rawDays = b.days !== undefined && b.days !== "" && b.days !== null ? Number(b.days) : null;
+    if (rawDays !== null && (!Number.isFinite(rawDays) || rawDays < 0 || rawDays > 3650)) {
+      throw new HttpError(422, "days must be between 0 and 3650");
+    }
     const result = launchRecallCampaign(clinic, {
       kind,
       name: b.name ? String(b.name) : undefined,
       template_name: b.template_name ? String(b.template_name) : undefined,
       custom_message: b.custom_message ? String(b.custom_message) : undefined,
-      days,
+      days: rawDays,
       contacts: Array.isArray(b.contacts) ? b.contacts.map(String) : undefined,
       actor: req.principal!.username,
     });
@@ -3009,6 +3410,9 @@ app.patch(
     if (!["waiting", "serving", "completed", "skipped", "cancelled"].includes(status)) {
       throw new HttpError(422, "Invalid token status");
     }
+    if (token.status === "cancelled" && ["waiting", "serving"].includes(status)) {
+      throw new HttpError(409, "Issue a new token instead of reopening a cancelled token");
+    }
     const now = nowSec();
     if (status === "serving") {
       for (const other of db.queue_tokens) {
@@ -3021,11 +3425,14 @@ app.patch(
         ) {
           other.status = "completed";
           other.completed_at = now;
+          db.audit(req.principal!.username, "queue.token_completed", `${other.date} ${other.session_id} #${other.token_number}`, other.clinic_id);
         }
       }
       token.called_at = now;
     } else if (status === "completed") {
       token.completed_at = now;
+    } else if (status === "waiting") {
+      token.completed_at = null;
     }
     token.status = status as typeof token.status;
     db.audit(req.principal!.username, `queue.token_${status}`, `${token.date} ${token.session_id} #${token.token_number}`, token.clinic_id);
@@ -3069,6 +3476,8 @@ app.put(
     clinic.booking_mode = mode;
     if (Array.isArray(b.token_sessions) && b.token_sessions.length > 0) {
       const cleaned: TokenSessionConfig[] = [];
+      const seenIds = new Set<string>();
+      const validTime = (v: string) => /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(v);
       for (const raw of b.token_sessions.slice(0, 6)) {
         const id = String(raw?.id || "")
           .trim()
@@ -3078,11 +3487,23 @@ app.put(
         const label = String(raw?.label || "").trim().slice(0, 60);
         const start = String(raw?.start || "09:30").trim();
         const end = String(raw?.end || "13:00").trim();
-        const maxTokens = Math.max(1, Math.min(500, Math.round(Number(raw?.max_tokens) || 30)));
-        const avgMinutes = Math.max(1, Math.min(120, Math.round(Number(raw?.avg_minutes) || 10)));
-        if (!id || !label || !/^\d{2}:\d{2}$/.test(start) || !/^\d{2}:\d{2}$/.test(end)) {
-          throw new HttpError(422, "Each queue session needs a valid id, label, and HH:MM start/end time");
+        const maxNum = raw?.max_tokens !== undefined ? Number(raw.max_tokens) : 30;
+        const avgNum = raw?.avg_minutes !== undefined ? Number(raw.avg_minutes) : 10;
+        if (
+          !id ||
+          seenIds.has(id) ||
+          !label ||
+          !validTime(start) ||
+          !validTime(end) ||
+          start >= end ||
+          !Number.isFinite(maxNum) ||
+          !Number.isFinite(avgNum)
+        ) {
+          throw new HttpError(422, "Each queue session needs a unique id, label, valid start < end HH:MM times, and numeric capacity");
         }
+        seenIds.add(id);
+        const maxTokens = Math.max(1, Math.min(500, Math.round(maxNum)));
+        const avgMinutes = Math.max(1, Math.min(120, Math.round(avgNum)));
         cleaned.push({ id, label, start, end, max_tokens: maxTokens, avg_minutes: avgMinutes });
       }
       clinic.token_sessions = cleaned;
@@ -3092,6 +3513,187 @@ app.put(
     res.json({
       clinic: clinicDict(clinic),
       board: getQueueBoard(clinic),
+    });
+  }),
+);
+
+app.get(
+  "/api/admin/overview",
+  requireAuth,
+  wrap(async (req, res) => {
+    adminOnly(req.principal!);
+    const now = nowSec();
+    const databaseHealthy = await checkDatabaseHealth().then(() => true, () => false);
+    const monthStartDate = new Date();
+    const monthStart = Math.floor(
+      Date.UTC(monthStartDate.getUTCFullYear(), monthStartDate.getUTCMonth(), 1, 0, 0, 0) / 1000,
+    );
+    const cutoff30d = now - 30 * 86400;
+
+    const clinicNameMap = new Map(db.clinics.map((c) => [c.id, c.name]));
+
+    let liveAppointmentsToday = 0;
+    let liveAppointments30d = 0;
+    let openEnquiriesTotal = 0;
+    let needsAttentionTotal = 0;
+    let failedJobsTotal = 0;
+    let uncertainJobsTotal = 0;
+    let pendingJobsTotal = 0;
+    let mrrInr = 0;
+
+    const clinics = [...db.clinics]
+      .sort((a, b) => a.id - b.id)
+      .map((c) => {
+        const todayStr = localParts(c.timezone || "Asia/Kolkata", now).dateStr;
+        const appts = db.appointments.filter((a) => a.clinic_id === c.id && a.source !== "demo");
+        const todayCount = appts.filter(
+          (a) => a.status === "confirmed" && localParts(c.timezone || "Asia/Kolkata", a.starts).dateStr === todayStr,
+        ).length;
+        const appts30d = appts.filter((a) => a.starts >= cutoff30d && a.status !== "cancelled");
+        const attended30d = appts30d.filter((a) => a.status === "completed").length;
+
+        const jobs = db.jobs.filter((j) => j.clinic_id === c.id);
+        const sentThisMonth = jobs.filter(
+          (j) =>
+            ["outbound", "reminder", "missed_call", "review", "recall"].includes(j.kind) &&
+            ["accepted", "sent", "delivered", "read", "uncertain"].includes(j.status) &&
+            j.created >= monthStart,
+        ).length;
+        const failedJobs = jobs.filter((j) => j.status === "failed").length;
+        const uncertainJobs = jobs.filter((j) => j.status === "uncertain").length;
+        const pendingJobs = jobs.filter((j) => ["pending", "retry", "dispatching"].includes(j.status)).length;
+
+        const threads = db.threads.filter((t) => t.clinic_id === c.id && t.channel !== "demo");
+        const needsAttention = threads.filter((t) => Boolean(t.attention)).length;
+        const openEnquiries = db.enquiries.filter(
+          (e) => e.clinic_id === c.id && !["booked", "lost"].includes(e.status),
+        ).length;
+        const staffCount = db.users.filter((u) => u.clinic_id === c.id && u.active).length;
+        const voiceUsage = voiceUsageForMonth(c, now);
+
+        const templatesApprovedCount = [
+          c.template_approved,
+          c.reminder_buttons_approved,
+          c.missed_call_template_approved,
+          c.review_template_approved,
+        ].filter(Boolean).length;
+
+        liveAppointmentsToday += todayCount;
+        liveAppointments30d += appts30d.length;
+        openEnquiriesTotal += openEnquiries;
+        needsAttentionTotal += needsAttention;
+        failedJobsTotal += failedJobs;
+        uncertainJobsTotal += uncertainJobs;
+        pendingJobsTotal += pendingJobs;
+        if (!c.pilot_end || c.pilot_end > now) {
+          mrrInr += Number(c.monthly_fee || 0) + Number(voiceUsage.pack_monthly_fee || 0);
+        }
+
+        return {
+          id: c.id,
+          name: c.name,
+          doctor: c.doctor,
+          plan: c.plan,
+          monthly_fee: c.monthly_fee,
+          monthly_limit: c.monthly_limit,
+          messages_this_month: sentThisMonth,
+          pilot_end: c.pilot_end,
+          enabled: c.enabled,
+          number_id: c.number_id,
+          templates_approved_count: templatesApprovedCount,
+          template_approved: Boolean(c.template_approved),
+          reminder_buttons_approved: Boolean(c.reminder_buttons_approved),
+          missed_call_template_approved: Boolean(c.missed_call_template_approved),
+          review_template_approved: Boolean(c.review_template_approved),
+          live_bookings_today: todayCount,
+          live_bookings_30d: appts30d.length,
+          attended_30d: attended30d,
+          open_enquiries: openEnquiries,
+          needs_attention: needsAttention,
+          failed_jobs: failedJobs,
+          uncertain_jobs: uncertainJobs,
+          pending_jobs: pendingJobs,
+          voice_pack: voiceUsage.pack_id,
+          voice_minutes_used: voiceUsage.minutes_used,
+          voice_minutes_included: voiceUsage.minutes_included,
+          staff_count: staffCount,
+        };
+      });
+
+    const problemJobs = db.jobs
+      .filter((j) => ["failed", "uncertain"].includes(j.status))
+      .sort((a, b) => b.created - a.created || b.id - a.id)
+      .slice(0, 40)
+      .map((j) => ({
+        id: j.id,
+        clinic_id: j.clinic_id,
+        clinic_name: clinicNameMap.get(j.clinic_id) || `Clinic #${j.clinic_id}`,
+        thread_id: j.thread_id,
+        kind: j.kind,
+        status: j.status,
+        attempts: j.attempts,
+        error: j.error,
+        created: j.created,
+      }));
+
+    const recentAudits = [...db.audits]
+      .sort((a, b) => b.id - a.id)
+      .slice(0, 40)
+      .map((a) => ({
+        id: a.id,
+        actor: a.actor,
+        action: a.action,
+        target: a.target,
+        clinic_id: a.clinic_id,
+        clinic_name: a.clinic_id ? clinicNameMap.get(a.clinic_id) || `Clinic #${a.clinic_id}` : "Platform",
+        created: a.created,
+      }));
+
+    const activeSessions = Array.from(db.sessions.values()).filter((s) => s.expires > now).length;
+    const leadsSummary = {
+      total: db.leads.length,
+      new: db.leads.filter((l) => l.status === "new").length,
+      contacted: db.leads.filter((l) => l.status === "contacted").length,
+      qualified: db.leads.filter((l) => l.status === "qualified").length,
+      won: db.leads.filter((l) => l.status === "won").length,
+      closed: db.leads.filter((l) => l.status === "closed").length,
+    };
+
+    res.json({
+      system: {
+        mode: APP_MODE,
+        database: getDatabaseDialect(),
+        database_healthy: databaseHealthy,
+        worker_healthy: db.workerHeartbeat > now - 60,
+        worker_last_seen: db.workerHeartbeat || null,
+        kapso_configured: Boolean(KAPSO_API_KEY && KAPSO_WEBHOOK_SECRET),
+        kapso_sandbox: Boolean(kapsoSandbox),
+        clerk_enabled: isClerkEnabled(),
+        voice_tools_configured: Boolean(VOICE_TOOL_KEY),
+        retention_days: retentionDays(),
+        persistence: persistenceStats(),
+        active_sessions: activeSessions,
+      },
+      totals: {
+        clinics: clinics.length,
+        live_clinics: clinics.filter((c) => c.enabled).length,
+        paused_clinics: clinics.filter((c) => !c.enabled).length,
+        users: db.users.filter((u) => u.active).length,
+        live_appointments_today: liveAppointmentsToday,
+        live_appointments_30d: liveAppointments30d,
+        open_enquiries: openEnquiriesTotal,
+        needs_attention: needsAttentionTotal,
+        failed_jobs: failedJobsTotal,
+        uncertain_jobs: uncertainJobsTotal,
+        pending_jobs: pendingJobsTotal,
+        sales_leads_open: leadsSummary.new + leadsSummary.contacted + leadsSummary.qualified,
+        sales_leads_total: leadsSummary.total,
+        mrr_inr: mrrInr,
+      },
+      clinics,
+      problem_jobs: problemJobs,
+      recent_audits: recentAudits,
+      leads_summary: leadsSummary,
     });
   }),
 );
@@ -3144,6 +3746,13 @@ app.get(
 app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
   if (err instanceof HttpError) {
     return res.status(err.status).json({ detail: err.detail });
+  }
+  const bodyErr = err as { type?: string; status?: number } | null;
+  if (bodyErr?.type === "entity.parse.failed" || (err instanceof SyntaxError && bodyErr?.status === 400)) {
+    return res.status(400).json({ detail: "Invalid JSON request body" });
+  }
+  if (bodyErr?.type === "entity.too.large") {
+    return res.status(413).json({ detail: "Request payload too large" });
   }
   console.error("[Jyutrix] Unhandled error:", err);
   res.status(500).json({ detail: "Internal server error" });

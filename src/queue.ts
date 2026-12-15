@@ -147,6 +147,10 @@ export function advanceQueueSession(
   actor: string,
 ): { completed: QueueToken | null; serving: QueueToken | null } {
   const date = dateInput ? parseDateStr(dateInput).iso : localParts(clinic.timezone, nowSec()).dateStr;
+  const sessions = getTokenSessions(clinic);
+  if (!sessions.some((s) => s.id === sessionId)) {
+    throw new HttpError(422, "Unknown queue session");
+  }
   const now = nowSec();
   const tokens = db.queue_tokens
     .filter((t) => t.clinic_id === clinic.id && t.date === date && t.session_id === sessionId)
@@ -156,6 +160,7 @@ export function advanceQueueSession(
   if (current) {
     current.status = "completed";
     current.completed_at = now;
+    db.audit(actor, "queue.token_completed", `${date} ${sessionId} #${current.token_number}`, clinic.id);
   }
 
   const next = tokens.find((t) => t.status === "waiting") || null;

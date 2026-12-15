@@ -33,7 +33,7 @@ export function businessTime(clinic: Clinic, ts: number): number {
       (schedule.leave_dates || []).includes(lp.dateStr);
     if (!closed) {
       if (currentTs < opens) return opens;
-      if (currentTs < closes) return currentTs;
+      if (currentTs < closes) return Math.floor(currentTs);
     }
     const nextDate = addDaysDateStr(lp.dateStr, 1);
     const [ny, nm, nd] = nextDate.split("-").map(Number);
@@ -153,17 +153,23 @@ export function createManualEnquiry(
 ): { enquiry: Enquiry; created: boolean } {
   const now = nowSec();
   const contact = payload.contact.replace(/^\+/, "");
+  const thread = db.threads.find(
+    (t) => t.clinic_id === clinic.id && t.contact === contact && t.channel === "whatsapp",
+  );
   let enquiry = findEnquiry(clinic.id, contact);
   const created = !enquiry;
   if (!enquiry) {
-    const thread = db.threads.find(
-      (t) => t.clinic_id === clinic.id && t.contact === contact && t.channel === "whatsapp",
-    );
-    enquiry = createEnquiryRecord(clinic, payload.name, contact, payload.source, now);
+    enquiry = createEnquiryRecord(clinic, payload.name, contact, payload.source, now, !thread?.opted_out);
     enquiry.thread_id = thread ? thread.id : null;
     addEvent(enquiry, "created", `Added by staff (${payload.source})`, actor);
+  } else if (enquiry.status === "lost") {
+    enquiry.status = "new";
+    enquiry.next_followup = thread?.opted_out ? null : defaultDue(clinic, now);
+    addEvent(enquiry, "status", "lost → new (returning request)", actor);
   }
-  if (payload.service_interest) enquiry.service_interest = payload.service_interest;
+  if (payload.service_interest && (created || payload.source !== "website" || !enquiry.service_interest)) {
+    enquiry.service_interest = payload.service_interest;
+  }
   if (payload.note) addEvent(enquiry, "note", payload.note, actor);
   enquiry.last_activity = now;
   return { enquiry, created };
@@ -188,8 +194,11 @@ export function applyFollowup(
   if (!(OPEN_STATUSES as readonly string[]).includes(enquiry.status)) {
     throw new HttpError(409, `This enquiry is already ${enquiry.status}`);
   }
-  if (!OUTCOMES[outcome]) {
+  if (!Object.hasOwn(OUTCOMES, outcome)) {
     throw new HttpError(422, "Unknown follow-up outcome");
+  }
+  if (days !== undefined && days !== null && (!Number.isInteger(days) || days < 1 || days > 3650)) {
+    throw new HttpError(422, "Follow-up days must be a whole number between 1 and 3650");
   }
   const now = nowSec();
   const later = (n: number) => businessTime(clinic, now + n * 86400);
@@ -260,25 +269,25 @@ export function followupQueue(clinic: Clinic, nowInput?: number) {
     (e) => e.clinic_id === clinic.id && (OPEN_STATUSES as readonly string[]).includes(e.status),
   );
 
-  const overdue = open
+  const allOverdue = open
     .filter((e) => e.next_followup !== null && e.next_followup <= now)
-    .sort((a, b) => (a.next_followup || 0) - (b.next_followup || 0))
-    .slice(0, QUEUE_LIMIT);
+    .sort((a, b) => (a.next_followup || 0) - (b.next_followup || 0));
+  const overdue = allOverdue.slice(0, QUEUE_LIMIT);
 
-  const todayRows = open
+  const allTodayRows = open
     .filter((e) => e.next_followup !== null && e.next_followup > now && e.next_followup < endToday)
-    .sort((a, b) => (a.next_followup || 0) - (b.next_followup || 0))
-    .slice(0, QUEUE_LIMIT);
+    .sort((a, b) => (a.next_followup || 0) - (b.next_followup || 0));
+  const todayRows = allTodayRows.slice(0, QUEUE_LIMIT);
 
-  const unscheduled = open
+  const allUnscheduled = open
     .filter((e) => {
       if (e.next_followup !== null) return false;
       if (!e.thread_id) return true;
       const thread = db.threads.find((t) => t.id === e.thread_id);
       return !thread || !thread.opted_out;
     })
-    .sort((a, b) => b.last_activity - a.last_activity)
-    .slice(0, QUEUE_LIMIT);
+    .sort((a, b) => b.last_activity - a.last_activity);
+  const unscheduled = allUnscheduled.slice(0, QUEUE_LIMIT);
 
   const upcoming = open.filter((e) => e.next_followup !== null && e.next_followup >= endToday).length;
 
@@ -287,9 +296,9 @@ export function followupQueue(clinic: Clinic, nowInput?: number) {
     today: todayRows.map((e) => asEnquiryDict(e, now)),
     unscheduled: unscheduled.map((e) => asEnquiryDict(e, now)),
     counts: {
-      overdue: overdue.length,
-      today: todayRows.length,
-      unscheduled: unscheduled.length,
+      overdue: allOverdue.length,
+      today: allTodayRows.length,
+      unscheduled: allUnscheduled.length,
       upcoming,
     },
     followup_hours: clinic.followup_hours,

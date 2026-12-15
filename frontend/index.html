@@ -63,8 +63,9 @@
           </form>
         </div>
         <p id="demo-login" class="hint" hidden>
-          Local demo · admin / demo-reception-2026<br />Demo conversations never
-          send real messages.
+          Local demo · Admin: <code>admin</code> / <code>demo-reception-2026</code><br />
+          Doctor: <code>doctor</code> / <code>demo-doctor-2026</code><br />
+          Demo conversations never send real messages.
         </p>
         <div id="login-error" role="alert"></div>
         <p class="hint"><a href="/">← Back to Jyutrix</a></p>
@@ -88,6 +89,7 @@
           <div class="nav-group">
             <p class="nav-label">Front desk</p>
             <button data-view="overview" class="active" aria-current="page"><span>Overview</span></button>
+            <button data-view="doctor" id="doctor-nav" hidden><span>My Today</span></button>
             <button data-view="appointments"><span>Appointments</span></button>
             <button data-view="queue"><span>Token queue</span></button>
             <button data-view="inbox"><span>Conversations</span><b id="attention-count"></b></button>
@@ -107,12 +109,14 @@
             <button data-view="delivery"><span>Message delivery</span></button>
             <button data-view="setup"><span>Go-live setup</span><b id="setup-count"></b></button>
             <button data-view="settings"><span>Clinic settings</span></button>
+            <button data-view="admin" id="admin-nav" hidden><span>Admin monitor</span><b id="admin-alert-count"></b></button>
             <button data-view="leads" id="leads-nav" hidden><span>Sales enquiries</span></button>
             <button data-view="demo" id="demo-nav"><span>Try the demo</span></button>
           </div>
         </nav>
         <div class="sidebar-bottom">
           <p id="account"></p>
+          <button id="change-password-btn" class="quiet" type="button" data-action="change-password" hidden>Change password</button>
           <button id="logout" class="quiet">Sign out <span aria-hidden="true">↗</span></button>
         </div>
       </aside>

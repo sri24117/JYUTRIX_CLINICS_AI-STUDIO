@@ -187,7 +187,7 @@ export function performanceReport(clinic: Clinic, p: PeriodWindow, nowInput?: nu
     db.jobs.filter(
       (j) =>
         j.clinic_id === cid &&
-        ["outbound", "reminder"].includes(j.kind) &&
+        ["outbound", "reminder", "missed_call", "review", "recall"].includes(j.kind) &&
         j.status === status &&
         within(j.created, p),
     ).length;
@@ -287,7 +287,7 @@ export function performanceReport(clinic: Clinic, p: PeriodWindow, nowInput?: nu
 function safeCsvCell(value: unknown): string {
   if (value === null || value === undefined) return '""';
   let s = String(value);
-  if (typeof value === "string" && /^[=+\-@\t\r]/.test(s)) {
+  if (typeof value === "string" && (/^[=+\-@\t\r\n]/.test(s) || /^[=+\-@]/.test(s.trimStart()))) {
     s = "'" + s;
   }
   return `"${s.replaceAll('"', '""')}"`;

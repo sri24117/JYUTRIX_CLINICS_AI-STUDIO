@@ -38,6 +38,7 @@ const state = {
   readiness: null,
   timelineDay: "",
   timelineDoctor: null,
+  doctorDate: "",
   reviews: null,
   presets: [],
   copilotResult: null,
@@ -147,6 +148,8 @@ function post(path, data = {}) {
 }
 function showLogin() {
   state.user = null;
+  state.doctorDate = "";
+  state.timelineDoctor = null;
   $("#workspace").hidden = true;
   $("#login").hidden = false;
   clearInterval(refreshTimer);
@@ -162,6 +165,7 @@ function empty(title, body = "") {
 }
 const titles = {
   overview: "Overview",
+  doctor: "My Today",
   appointments: "Appointments",
   queue: "Token queue",
   inbox: "Conversations",
@@ -177,6 +181,7 @@ const titles = {
   voice: "Voice AI & minutes",
   followups: "Follow-ups",
   setup: "Go-live setup",
+  admin: "Admin monitor",
 };
 async function launch() {
   state.clinics = await api("/api/clinics");
@@ -195,8 +200,29 @@ async function launch() {
     state.user.mode === "production"
       ? "Clinic workspace"
       : "Demo workspace";
-  $("#demo-nav").hidden = state.user.mode === "production";
+  $("#demo-nav").hidden = state.user.mode === "production" || state.user.role === "doctor";
   $("#leads-nav").hidden = state.user.role !== "admin";
+  if ($("#admin-nav")) $("#admin-nav").hidden = state.user.role !== "admin";
+  const isReceptionist = state.user.role === "receptionist";
+  const isDoctor = state.user.role === "doctor";
+  if ($("#change-password-btn")) {
+    $("#change-password-btn").hidden = state.user.auth_provider === "clerk";
+  }
+  if ($("#doctor-nav")) $("#doctor-nav").hidden = isReceptionist;
+  for (const view of ["reports", "recalls", "reviews", "voice", "setup", "settings"]) {
+    const btn = $(`#workspace-nav button[data-view=${view}]`);
+    if (btn) btn.hidden = isReceptionist || isDoctor;
+  }
+  for (const view of ["overview", "enquiries", "followups", "inbox", "delivery"]) {
+    const btn = $(`#workspace-nav button[data-view=${view}]`);
+    if (btn) btn.hidden = isDoctor;
+  }
+  if (isDoctor && state.user.doctor_id) {
+    state.timelineDoctor = state.user.doctor_id;
+  }
+  if (isDoctor && !["doctor", "appointments", "queue"].includes(state.view)) {
+    state.view = "doctor";
+  }
   await load();
   clearInterval(refreshTimer);
   refreshTimer = setInterval(() => {
@@ -215,21 +241,23 @@ async function load(render = true) {
     return;
   }
   const id = state.clinic.id;
+  const isDoctor = state.user?.role === "doctor";
+  const isReceptionist = state.user?.role === "receptionist";
   const results = await Promise.all([
-    api(`/api/threads?clinic_id=${id}`),
+    isDoctor ? Promise.resolve([]) : api(`/api/threads?clinic_id=${id}`),
     api(`/api/appointments?clinic_id=${id}`),
-    api(`/api/jobs?clinic_id=${id}`),
-    api(`/api/reports?clinic_id=${id}`),
+    isDoctor ? Promise.resolve([]) : api(`/api/jobs?clinic_id=${id}`),
+    isDoctor ? Promise.resolve({}) : api(`/api/reports?clinic_id=${id}`),
     api("/api/status"),
     api(`/api/clinics/${id}/entitlements`),
-    api(`/api/followups?clinic_id=${id}`),
-    api(`/api/voice/calls?clinic_id=${id}`),
+    isDoctor ? Promise.resolve({ counts: { overdue: 0, today: 0 } }) : api(`/api/followups?clinic_id=${id}`),
+    isDoctor || isReceptionist ? Promise.resolve(null) : api(`/api/voice/calls?clinic_id=${id}`),
   ]);
   if (state.clinic.id !== id) return;
   [state.threads, state.appts, state.jobs, state.report, state.status, state.entitlements, state.followups, state.voice] =
     results;
   // Readiness changes only when someone acts on it, so it is not part of the 15-second refresh.
-  if (render || state.view === "setup" || !state.readiness || state.readiness.clinic_id !== id) {
+  if (!isDoctor && !isReceptionist && (render || state.view === "setup" || !state.readiness || state.readiness.clinic_id !== id)) {
     state.readiness = await api(`/api/clinics/${id}/readiness`);
     paintSetupBadge();
   }
@@ -247,7 +275,8 @@ async function load(render = true) {
           : "";
     voiceBadge.title = vu.alert_message || "";
   }
-  $("#waitlist-nav").hidden = !state.entitlements.limits?.waitlist;
+  $("#waitlist-nav").hidden =
+    state.user.role === "receptionist" || state.user.role === "doctor" || !state.entitlements.limits?.waitlist;
   $("#attention-count").textContent =
     state.threads.filter((t) => t.attention).length || "";
   const missing = [];
@@ -278,6 +307,8 @@ async function load(render = true) {
       paintFollowups();
     } else if (state.view === "voice" && !render && $("#voice-body")) {
       paintVoice();
+    } else if (state.view === "doctor" && !render && $("#doctor-body")) {
+      await refreshDoctorView();
     } else if (state.view === "queue" && !render && $("#queue-body")) {
       await refreshQueue();
     } else if (state.view === "recalls" && !render && $("#recalls-body")) {
@@ -322,7 +353,7 @@ function workspaceOnboardingForm({ business_types, workflows, specialties }) {
           <label><span data-workspace-staff-label>Team member name (optional)</span><input name="doctor" maxlength="120"></label>
           <label>Role label<input name="staff_label" maxlength="40" placeholder="Team member"></label>
           <label>Appointment length (minutes)<input name="duration" type="number" min="5" max="120" value="30" required></label>
-          <label>Starting price per service, ₹ (optional)<input name="fee" type="number" min="0" max="1000000" step="0.01" placeholder="Leave blank for a quote"></label>
+          <label>Starting price per service, ₹ (optional)<input name="fee" type="number" min="0" max="1000000" step="1" placeholder="Leave blank for a quote"></label>
         </fieldset>
         <fieldset class="full form-grid onboarding-fields" data-workspace-fields="tokens" hidden disabled>
           <legend>Walk-in queue</legend>
@@ -396,9 +427,17 @@ function renderView() {
     if (active) button.setAttribute("aria-current", "page");
     else button.removeAttribute("aria-current");
   });
+  document.querySelectorAll("#workspace-nav .nav-group").forEach((group) => {
+    const hasVisible = [...group.querySelectorAll("button[data-view]")].some((b) => !b.hidden);
+    group.hidden = !hasVisible;
+  });
   $("#page-title").textContent = business && state.view === "settings" ? "Business settings" : titles[state.view];
   if (state.view === "leads" && state.user.role === "admin") {
     renderLeads();
+    return;
+  }
+  if (state.view === "admin" && state.user.role === "admin") {
+    renderAdminMonitor();
     return;
   }
   if (!state.clinic) {
@@ -407,6 +446,7 @@ function renderView() {
   }
   ({
     overview: renderOverview,
+    doctor: renderDoctorView,
     appointments: renderAppointments,
     queue: renderQueue,
     inbox: renderInbox,
@@ -526,7 +566,8 @@ async function refreshTimeline() {
   const clinicId = state.clinic.id;
   const day = state.timelineDay || clinicTodayStr();
   const params = new URLSearchParams({ clinic_id: String(clinicId), day });
-  if (state.timelineDoctor) params.set("doctor_id", String(state.timelineDoctor));
+  const scopedDoc = state.user?.role === "doctor" && state.user.doctor_id ? state.user.doctor_id : state.timelineDoctor;
+  if (scopedDoc) params.set("doctor_id", String(scopedDoc));
   try {
     const data = await api(`/api/schedule/timeline?${params}`);
     if (!$("#quick-timeline") || state.clinic.id !== clinicId) return;
@@ -561,8 +602,144 @@ async function refreshTimeline() {
     wrap.innerHTML = `<p class="hint">${esc(e.message)}</p>`;
   }
 }
+function reminderStatusMeta(response) {
+  if (!response || response === "pending") return null;
+  const labels = {
+    confirmed: ["Reminder: confirmed", "good"],
+    reschedule_requested: ["Reschedule requested", "warn"],
+    cancelled: ["Cancelled via reminder", "bad"],
+    sent: ["Reminder sent", ""],
+    failed: ["Reminder failed", "bad"],
+  };
+  return labels[response] || [`Reminder: ${String(response).replaceAll("_", " ")}`, ""];
+}
+function scopedAppointments() {
+  const lockedDoctorId = state.user?.role === "doctor" ? state.user.doctor_id || null : null;
+  return lockedDoctorId ? state.appts.filter((a) => a.doctor_id === lockedDoctorId) : state.appts;
+}
+function renderDoctorView() {
+  $("#content").innerHTML = `<div id="doctor-body"><p class="panel" role="status">Loading today’s patient queue…</p></div>`;
+  refreshDoctorView().catch((e) => {
+    if ($("#doctor-body")) {
+      $("#doctor-body").innerHTML = `<div class="panel"><p role="alert">${esc(e.message)}</p><button type="button" class="secondary" data-action="refresh-doctor-view">Try again</button></div>`;
+    }
+  });
+}
+async function refreshDoctorView() {
+  if (!state.clinic || state.view !== "doctor") return;
+  const clinic = state.clinic;
+  const day = state.doctorDate || clinicTodayStr();
+  const [doctors, queueBoard] = await Promise.all([
+    api(`/api/doctors?clinic_id=${clinic.id}`),
+    api(`/api/queue?clinic_id=${clinic.id}&date=${day}`),
+  ]);
+  if (state.clinic?.id !== clinic.id || state.view !== "doctor") return;
+  state.doctors = doctors;
+  state.queue = queueBoard;
+  paintDoctorView();
+}
+function paintDoctorView() {
+  const target = $("#doctor-body");
+  if (!target || !state.clinic) return;
+  const clinic = state.clinic;
+  const todayStr = clinicTodayStr();
+  const viewDate = state.doctorDate || todayStr;
+  const isToday = viewDate === todayStr;
+  const lockedDoctorId = state.user?.role === "doctor" ? state.user.doctor_id || null : null;
+  const activeDoctors = (state.doctors || []).filter((d) => d.active);
+  const selectedDoctorId =
+    lockedDoctorId ||
+    (state.timelineDoctor && activeDoctors.some((d) => d.id === state.timelineDoctor)
+      ? state.timelineDoctor
+      : null);
+
+  const dayAppts = state.appts
+    .filter((a) => {
+      if (a.source === "demo" || a.status === "cancelled") return false;
+      const dStr = new Date(a.starts * 1000).toLocaleDateString("en-CA", {
+        timeZone: clinic.timezone || "Asia/Kolkata",
+      });
+      if (dStr !== viewDate) return false;
+      if (selectedDoctorId && a.doctor_id !== selectedDoctorId) return false;
+      return true;
+    })
+    .sort((a, b) => a.starts - b.starts);
+
+  const confirmedCount = dayAppts.filter((a) => a.status === "confirmed").length;
+  const attendedCount = dayAppts.filter((a) => a.status === "completed").length;
+  const noShowCount = dayAppts.filter((a) => a.status === "no_show").length;
+
+  const board = state.queue;
+  const waitingTokens = (board?.sessions || []).reduce(
+    (acc, s) => acc + (s.tokens ? s.tokens.filter((tk) => tk.status === "waiting").length : 0),
+    0,
+  );
+  const servingList = (board?.sessions || [])
+    .map((s) => (s.tokens || []).find((tk) => tk.status === "serving"))
+    .filter(Boolean);
+
+  const filterHtml =
+    !lockedDoctorId && activeDoctors.length > 1
+      ? `<label class="inline-filter">Doctor <select id="doctor-view-filter"><option value="">All doctors</option>${activeDoctors.map((d) => `<option value="${d.id}" ${selectedDoctorId === d.id ? "selected" : ""}>${esc(d.name)}</option>`).join("")}</select></label>`
+      : "";
+
+  const metricsHtml = `<div class="metrics">${[
+    ["Waiting / Confirmed", confirmedCount, isToday ? `Scheduled for ${todayStr}` : `Scheduled for ${viewDate}`],
+    ["Walk-in tokens waiting", waitingTokens, servingList.length ? `Now serving #${servingList[0].token_number}` : "No token active"],
+    [isToday ? "Attended today" : "Attended", attendedCount, isToday ? "Marked completed" : `Completed on ${viewDate}`],
+    ["No-shows", noShowCount, isToday ? "Missed today" : `Missed on ${viewDate}`],
+  ]
+    .map(([l, v, s]) => `<div class="metric"><p>${esc(l)}</p><strong>${esc(v)}</strong><small>${esc(s)}</small></div>`)
+    .join("")}</div>`;
+
+  const queueHtml =
+    clinic.booking_mode !== "slots" && clinic.booking_mode !== "enquiries" && board
+      ? `<section class="panel"><div class="panel-heading"><div><h3>${isToday ? "Today’s" : `${esc(viewDate)}`} walk-in token queue</h3><p>Call the next waiting patient or mark the current token done.</p></div><div class="actions"><button type="button" class="secondary" data-action="refresh-doctor-view">Refresh</button></div></div>${
+          board.sessions
+            .map((s) => {
+              const serving = (s.tokens || []).find((tk) => tk.status === "serving");
+              const waiting = (s.tokens || []).filter((tk) => tk.status === "waiting");
+              return `<div class="session-box"><div class="session-head"><strong>${esc(s.label)}</strong> <span>${s.start}–${s.end}</span> <button type="button" class="primary" data-action="queue-next" data-session="${esc(s.id)}">Call next patient →</button></div>${
+                serving
+                  ? `<p>Now serving: <strong>Token #${esc(serving.token_number)} · ${esc(serving.patient_name)}</strong>${serving.notes ? ` <span class="hint">(${esc(serving.notes)})</span>` : ""} <button type="button" class="secondary" data-action="token-status" data-id="${serving.id}" data-status="completed">Mark done</button></p>`
+                  : `<p class="hint">No token currently serving in this session.</p>`
+              }${
+                waiting.length
+                  ? `<p class="hint">Waiting (${waiting.length}): ${waiting.slice(0, 8).map((w) => `#${w.token_number} ${esc(w.patient_name)}${w.notes ? ` (${esc(w.notes)})` : ""}`).join(" · ")}</p>`
+                  : ""
+              }</div>`;
+            })
+            .join("")
+        }</section>`
+      : "";
+
+  const apptsHtml = `<section class="panel"><div class="panel-heading"><div><h3>${isToday ? `Today’s appointments (${todayStr})` : `Appointments (${viewDate})`}</h3><p>Chair-side view of live patients${lockedDoctorId ? "" : " across clinic doctors"}.</p></div><div class="actions">${filterHtml}<input id="doctor-view-date" type="date" value="${esc(viewDate)}" aria-label="Schedule date">${!isToday ? '<button type="button" class="secondary" data-action="doctor-today">Today</button>' : ""}<button type="button" class="secondary" data-action="print-doctor-day">Print / PDF</button></div></div>${
+    dayAppts.length
+      ? `<div class="table-wrap"><table><thead><tr><th>Time</th><th>Patient</th><th>Service</th><th>Doctor</th><th>Status</th><th>Action</th></tr></thead><tbody>${dayAppts
+          .map((a) => {
+            const rem = reminderStatusMeta(a.reminder_response);
+            return `<tr><td><strong>${esc(a.label)}</strong></td><td><strong>${esc(a.name)}</strong><small>${esc(a.contact)}</small></td><td>${esc(a.service)}</td><td>${esc(a.doctor)}</td><td>${pill(a.status.replace("_", " "), a.status === "completed" ? "good" : a.status === "no_show" ? "bad" : "")}${rem ? `<div class="sub-pill">${pill(rem[0], rem[1])}</div>` : ""}</td><td class="actions">${
+              a.status === "confirmed"
+                ? `<button type="button" class="secondary" data-action="complete" data-id="${a.id}">Attended</button><button type="button" class="quiet" data-action="no-show" data-id="${a.id}">No-show</button>`
+                : `<span class="hint">—</span>`
+            }</td></tr>`;
+          })
+          .join("")}</tbody></table></div>`
+      : empty(isToday ? "No appointments scheduled for today" : `No appointments scheduled for ${viewDate}`, "Confirmed WhatsApp, phone, and walk-in bookings for this date appear here automatically.")
+  }</section>`;
+
+  target.innerHTML = `${metricsHtml}${queueHtml}${apptsHtml}`;
+  const docFilter = $("#doctor-view-filter");
+  if (docFilter) {
+    docFilter.addEventListener("change", () => {
+      state.timelineDoctor = docFilter.value ? Number(docFilter.value) : null;
+      paintDoctorView();
+    });
+  }
+}
+
 function renderAppointments() {
-  const rows = state.appts;
+  const rows = scopedAppointments();
   const dayVal = state.timelineDay || clinicTodayStr();
   $("#content").innerHTML =
     `<section class="panel"><div class="panel-heading"><div><h3>One-tap desk timeline</h3><p>Tap any open slot to block it immediately for a phone call or walk-in—WhatsApp stops offering it right away. Add the patient’s name later when the desk is quiet.</p></div><div class="actions"><input id="timeline-day" type="date" value="${esc(dayVal)}" aria-label="Timeline date"><button class="secondary" data-action="refresh-timeline">Refresh slots</button></div></div><div class="timeline-legend"><span><i class="dot-open"></i> Open (tap to block)</span><span><i class="dot-peak"></i> Walk-in priority (request only)</span><span><i class="dot-held"></i> 5-min WhatsApp hold</span><span><i class="dot-blocked"></i> Desk quick-block</span><span><i class="dot-booked"></i> Confirmed</span></div><div id="quick-timeline"><p class="hint">Loading today’s slots…</p></div></section><section class="panel"><div class="panel-heading"><div><h3>All appointments</h3><p>WhatsApp, phone, and walk-in bookings in one live schedule.</p></div><button class="primary" data-action="new-appointment">+ Book appointment</button></div><div class="toolbar"><input id="appointment-search" placeholder="Search patient or contact" aria-label="Search appointments"><select id="appointment-filter" class="status-filter" aria-label="Filter appointments"><option value="">All statuses</option>${["confirmed", "completed", "no_show", "cancelled"].map((s) => `<option>${s}</option>`).join("")}</select><button class="secondary" data-action="export">Export CSV</button></div><div class="table-wrap"><table><thead><tr><th>Patient</th><th>Appointment</th><th>Status</th><th>Source</th><th>Actions</th></tr></thead><tbody id="appointment-rows">${rows.map((a) => appointmentRow(a)).join("")}</tbody></table></div>${!rows.length ? empty("No appointments yet", "Tap a slot above to quick-block, book manually, or let patients confirm on WhatsApp.") : ""}</section>`;
@@ -625,7 +802,7 @@ function clinicFields(c = {}) {
     walkin_windows: [],
   };
   const ww = (s.walkin_windows || [])[0] || {};
-  return `<div class="form-grid"><label>${business ? "Business name" : "Clinic name"}<input name="name" value="${esc(c.name || "")}" required maxlength="120"></label><label>${esc(business ? c.staff_label || "Team member" : "Doctor")} name<input name="doctor" value="${esc(c.doctor || "")}" required maxlength="120"></label><label>${business ? "Business phone" : "Clinic phone"}<input name="phone" value="${esc(c.phone || "")}" placeholder="+919…" required></label><label>${business ? "Starting service price" : "Consultation fee"} (₹)<input name="fee" type="number" min="0" value="${c.fee ?? 500}" required></label><label class="full">${business ? "Location or service area" : "Address"}<input name="address" value="${esc(c.address || "")}" ${business ? "" : "required"} maxlength="600"></label>${workspaceSettingsFields(c)}<label>Timezone<select name="timezone">${[...new Set([c.timezone || "Asia/Kolkata", "Asia/Kolkata", "UTC"])].map((z) => `<option ${c.timezone === z ? "selected" : ""}>${z}</option>`).join("")}</select></label><label>Appointment duration (minutes)<input name="duration" type="number" min="5" max="120" value="${s.duration}" required></label><label>Opens<input name="open" type="time" value="${s.open}" required></label><label>Closes<input name="close" type="time" value="${s.close}" required></label><label>Break starts (optional)<input name="break_start" type="time" value="${s.breaks[0]?.start || ""}"></label><label>Break ends<input name="break_end" type="time" value="${s.breaks[0]?.end || ""}"></label><label>Peak walk-in priority starts (optional)<input name="walkin_start" type="time" value="${ww.start || ""}"></label><label>Peak walk-in priority ends<input name="walkin_end" type="time" value="${ww.end || ""}"></label><p class="hint full">During a walk-in priority window, WhatsApp marks slots as <em>request only</em> and routes patient requests to your inbox instead of auto-confirming.</p><div class="full"><label>Closed days</label><div class="status-line">${["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((d, i) => `<label class="check-label"><input type="checkbox" name="closed_days" value="${i}" ${s.closed_days.includes(i) ? "checked" : ""}>${d}</label>`).join("")}</div></div><label class="full">Leave dates (one YYYY-MM-DD per line)<textarea name="leave_dates">${esc(s.leave_dates.join("\n"))}</textarea></label><label class="full">Authorized staff WhatsApp numbers (one per line)<textarea name="staff_phones" placeholder="+919876543210">${esc((c.staff_phones || []).join("\n"))}</textarea><p class="hint">Receptionists and doctors listed here can text <code>BLOCK 11:00 Ramesh</code>, <code>WALKIN 4:30</code>, <code>UNBLOCK 11:00</code>, or <code>SLOTS</code> to your clinic WhatsApp number to update availability in 2 seconds.</p></label><label class="full">Google review link (optional)<input name="google_review_url" type="url" value="${esc(c.google_review_url || "")}" placeholder="https://g.page/r/.../review" maxlength="500"><p class="hint">Every patient who receives the post-visit feedback request gets the same optional Google review link.</p></label><label class="full">Website chat widget greeting<input name="widget_greeting" value="${esc(c.widget_greeting || "")}" placeholder="Hi! Ask about consultation fees, timings, or book on WhatsApp." maxlength="300"></label><label class="full">Approved service descriptions (one per line)<textarea name="services">${esc((c.services || ["Dental consultation"]).join("\n"))}</textarea><p class="hint">Patient-facing approved descriptions. Booking duration and fee are configured separately in Growth scheduling below.</p></label><label>WhatsApp phone number ID<input name="number_id" value="${esc(c.number_id || "")}" placeholder="From Kapso" ${state.user.role !== "admin" ? "disabled" : ""}></label><label>Monthly outgoing message allowance<input name="monthly_limit" type="number" min="1" value="${c.monthly_limit ?? 2000}" ${state.user.role !== "admin" ? "disabled" : ""}></label><label>Plan<select name="plan" ${state.user.role !== "admin" ? "disabled" : ""}>${["Pilot", "Starter", "Growth"].map((p) => `<option value="${p}" ${(c.plan || "Pilot") === p ? "selected" : ""}>${p}</option>`).join("")}</select></label><label>Monthly subscription (₹)<input name="monthly_fee" type="number" min="0" value="${c.monthly_fee ?? 4999}" ${state.user.role !== "admin" ? "disabled" : ""}></label><label>Plan expiry (optional)<input name="pilot_end" type="date" value="${c.pilot_end ? new Date(c.pilot_end * 1000).toISOString().slice(0, 10) : ""}" ${state.user.role !== "admin" ? "disabled" : ""}></label><div class="status-line"><label class="check-label"><input name="enabled" type="checkbox" ${c.enabled ? "checked" : ""}>Enable automated replies</label><label class="check-label"><input name="widget_enabled" type="checkbox" ${c.widget_enabled !== false ? "checked" : ""}>Enable embeddable website chat widget</label><label class="check-label"><input name="review_requests_enabled" type="checkbox" ${c.review_requests_enabled !== false ? "checked" : ""}>Send post-visit review check on completion</label><label class="check-label"><input name="template_approved" type="checkbox" ${c.template_approved ? "checked" : ""}>Reminder template approved</label><label class="check-label"><input name="reminder_buttons_approved" type="checkbox" ${c.reminder_buttons_approved ? "checked" : ""}>Quick-reply reminder template approved</label><p class="hint">Quick replies require a separate approved template with Confirm, Reschedule and Cancel buttons. See docs/KAPSO.md before enabling.</p></div><div class="full"><label>Approved questions & answers</label><p class="hint">Only add administrative answers approved by the clinic.</p><div id="faq-rows">${(c.faqs || []).map((f) => faqRow(f)).join("")}</div><button type="button" class="secondary" data-action="add-faq">+ Add answer</button></div></div>`;
+  return `<div class="form-grid"><label>${business ? "Business name" : "Clinic name"}<input name="name" value="${esc(c.name || "")}" required maxlength="120"></label><label>${esc(business ? c.staff_label || "Team member" : "Doctor")} name<input name="doctor" value="${esc(c.doctor || "")}" required maxlength="120"></label><label>${business ? "Business phone" : "Clinic phone"}<input name="phone" value="${esc(c.phone || "")}" placeholder="+919…" required></label><label>${business ? "Starting service price" : "Consultation fee"} (₹)<input name="fee" type="number" min="0" value="${c.fee ?? 500}" required></label><label class="full">${business ? "Location or service area" : "Address"}<input name="address" value="${esc(c.address || "")}" ${business ? "" : "required"} maxlength="600"></label>${workspaceSettingsFields(c)}<label>Timezone<select name="timezone">${[...new Set([c.timezone || "Asia/Kolkata", "Asia/Kolkata", "UTC"])].map((z) => `<option ${c.timezone === z ? "selected" : ""}>${z}</option>`).join("")}</select></label><label>Appointment duration (minutes)<input name="duration" type="number" min="5" max="120" value="${s.duration}" required></label><label>Opens<input name="open" type="time" value="${s.open}" required></label><label>Closes<input name="close" type="time" value="${s.close}" required></label><label>Break starts (optional)<input name="break_start" type="time" value="${s.breaks[0]?.start || ""}"></label><label>Break ends<input name="break_end" type="time" value="${s.breaks[0]?.end || ""}"></label><label>Peak walk-in priority starts (optional)<input name="walkin_start" type="time" value="${ww.start || ""}"></label><label>Peak walk-in priority ends<input name="walkin_end" type="time" value="${ww.end || ""}"></label><p class="hint full">During a walk-in priority window, WhatsApp marks slots as <em>request only</em> and routes patient requests to your inbox instead of auto-confirming.</p><div class="full"><label>Closed days</label><div class="status-line">${["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((d, i) => `<label class="check-label"><input type="checkbox" name="closed_days" value="${i}" ${s.closed_days.includes(i) ? "checked" : ""}>${d}</label>`).join("")}</div></div><label class="full">Leave dates (one YYYY-MM-DD per line)<textarea name="leave_dates">${esc(s.leave_dates.join("\n"))}</textarea></label><label class="full">Authorized staff WhatsApp numbers (one per line)<textarea name="staff_phones" placeholder="+919876543210">${esc((c.staff_phones || []).join("\n"))}</textarea><p class="hint">Receptionists and doctors listed here can text <code>BLOCK 11:00 Ramesh</code>, <code>WALKIN 4:30</code>, <code>UNBLOCK 11:00</code>, or <code>SLOTS</code> to your clinic WhatsApp number to update availability in 2 seconds.</p></label><label class="full">Google review link (optional)<input name="google_review_url" type="url" value="${esc(c.google_review_url || "")}" placeholder="https://g.page/r/.../review" maxlength="500"><p class="hint">Every patient who receives the post-visit feedback request gets the same optional Google review link.</p></label><label class="full">Website chat widget greeting<input name="widget_greeting" value="${esc(c.widget_greeting || "")}" placeholder="Hi! Ask about consultation fees, timings, or book on WhatsApp." maxlength="300"></label><label class="full">Approved service descriptions (one per line)<textarea name="services">${esc((c.services || ["Dental consultation"]).join("\n"))}</textarea><p class="hint">Patient-facing approved descriptions. Booking duration and fee are configured separately in Growth scheduling below.</p></label><label>WhatsApp phone number ID<input name="number_id" value="${esc(c.number_id || "")}" placeholder="From Kapso" ${state.user.role !== "admin" ? "disabled" : ""}></label><label>Monthly outgoing message allowance<input name="monthly_limit" type="number" min="1" value="${c.monthly_limit ?? 2000}" ${state.user.role !== "admin" ? "disabled" : ""}></label><label>Plan<select name="plan" ${state.user.role !== "admin" ? "disabled" : ""}>${["Pilot", "Starter", "Growth"].map((p) => `<option value="${p}" ${(c.plan || "Pilot") === p ? "selected" : ""}>${p}</option>`).join("")}</select></label><label>Monthly subscription (₹)<input name="monthly_fee" type="number" min="0" value="${c.monthly_fee ?? 4999}" ${state.user.role !== "admin" ? "disabled" : ""}></label><label>Plan expiry (optional)<input name="pilot_end" type="date" value="${c.pilot_end ? new Date(c.pilot_end * 1000).toISOString().slice(0, 10) : ""}" ${state.user.role !== "admin" ? "disabled" : ""}></label><div class="status-line"><label class="check-label"><input name="enabled" type="checkbox" ${c.enabled ? "checked" : ""}>Enable automated replies</label><label class="check-label"><input name="widget_enabled" type="checkbox" ${c.widget_enabled !== false ? "checked" : ""}>Enable embeddable website chat widget</label><label class="check-label"><input name="review_requests_enabled" type="checkbox" ${c.review_requests_enabled !== false ? "checked" : ""}>Send post-visit review check on completion</label><label class="check-label"><input name="template_approved" type="checkbox" ${c.template_approved ? "checked" : ""}>Reminder template approved</label><label class="check-label"><input name="reminder_buttons_approved" type="checkbox" ${c.reminder_buttons_approved ? "checked" : ""}>Quick-reply reminder template approved</label><label class="check-label"><input name="missed_call_template_approved" type="checkbox" ${c.missed_call_template_approved ? "checked" : ""}>Missed-call template approved</label><label class="check-label"><input name="review_template_approved" type="checkbox" ${c.review_template_approved ? "checked" : ""}>Review-request template approved</label><p class="hint">Quick replies, missed-call replies outside 24h, and review requests outside 24h require approved Meta templates. See docs/KAPSO.md before enabling.</p></div><div class="full"><label>Approved questions & answers</label><p class="hint">Only add administrative answers approved by the clinic.</p><div id="faq-rows">${(c.faqs || []).map((f) => faqRow(f)).join("")}</div><div class="actions"><button type="button" class="secondary" data-action="add-faq">+ Add answer</button><button type="button" class="quiet" data-action="import-knowledge">+ Import from notes</button></div></div></div>`;
 }
 function workspaceSettingsFields(c) {
   if (!c.business_type) return "";
@@ -686,6 +863,8 @@ function readClinic(form) {
     enabled: d.has("enabled"),
     template_approved: d.has("template_approved"),
     reminder_buttons_approved: d.has("reminder_buttons_approved"),
+    missed_call_template_approved: d.has("missed_call_template_approved"),
+    review_template_approved: d.has("review_template_approved"),
     plan: state.user.role === "admin" ? d.get("plan") : old.plan,
     monthly_fee:
       state.user.role === "admin"
@@ -760,6 +939,9 @@ async function renderGrowthCatalog() {
   }
 }
 
+function passwordFormHtml() {
+  return `<form id="password-form"><div class="form-grid"><label>Current password<input name="current" type="password" required autocomplete="current-password"></label><label>New password (16+ characters)<input name="new" type="password" required minlength="16" maxlength="128" autocomplete="new-password"></label></div><div class="form-actions"><button class="secondary">Change password & sign out</button></div></form>`;
+}
 function renderSettings() {
   const c = state.clinic;
   const canManageStaff = state.user.role === "admin" || state.user.role === "owner";
@@ -772,17 +954,26 @@ function renderSettings() {
   const voiceWebhookUrl = `${location.origin}/api/voice/webhook`;
   const widgetSnippet = `<script src="${location.origin}/widget.js" data-clinic-id="${c.id}" async></script>`;
   $("#content").innerHTML =
-    `<section class="panel"><div class="panel-heading"><div><h3>Approved clinic information</h3><p>This information guides patient replies and appointment availability.</p></div>${state.user.role === "admin" ? '<button class="secondary" data-action="new-clinic">+ Add workspace</button>' : ""}</div>${state.user.role === "receptionist" ? '<p class="hint">Ask the clinic owner to update settings.</p>' : `<form id="settings-form">${clinicFields(c)}<div class="form-actions"><button class="primary">Save clinic settings</button><p class="hint">Schedule changes affect new bookings. Review existing appointments separately.</p></div></form>`}</section><section class="panel"><div class="panel-heading"><div><h3>Embeddable Website Chat &amp; Lead Widget</h3><p>Paste this 1-line script before <code>&lt;/body&gt;</code> on the clinic’s website. Answers approved FAQs, captures callback leads directly into your <strong>Enquiries</strong> tab, and hands off to WhatsApp booking.</p></div>${pill(c.widget_enabled !== false ? "Widget active" : "Widget paused", c.widget_enabled !== false ? "good" : "warn")}</div><code id="widget-embed-code" class="embed-code">${esc(widgetSnippet)}</code><div class="actions"><button type="button" class="secondary" data-action="copy-widget-snippet">Copy 1-line embed snippet</button><button type="button" class="primary" data-action="preview-widget">Test widget live →</button></div></section><section class="panel"><h3>WhatsApp activation</h3><div class="setup-step"><span>1</span><div><strong>Connect the clinic’s number in Kapso</strong><p>Use the clinic-owned account. Save its phone number ID above.</p></div></div><div class="setup-step"><span>2</span><div><strong>Register the clinic webhook</strong><p>${state.status.kapso_sandbox ? "Choose Kapso events and select Message received. Use the HTTPS address of the sandbox webhook receiver." : "Use a Meta-format webhook and the signing secret configured on the server."}</p></div></div><div class="setup-step"><span>3</span><div><strong>${state.status.kapso_sandbox ? "Test with the activated phone" : "Approve the reminder template and test"}</strong><p>${state.status.kapso_sandbox ? "Send BOOK from the activated test phone and check for a reply. The sandbox supports text messages." : "Test booking, cancellation, staff takeover and message delivery with a staff phone and fictional details."}</p></div></div><div class="status-line">${pill(state.status.kapso_configured ? "Credentials entered" : "Credentials missing", "warn")}${pill(databaseLabel, databaseTone)}${pill(state.status.ai_mode)}</div></section><section class="panel"><div class="panel-heading"><div><h3>Inbound AI Voice Receptionist (Vapi / Bolna / Plivo)</h3><p>Connect your voice AI provider to check live slots, log booking requests with a 5-minute soft hold, and meter monthly call minutes.</p></div>${pill(state.status.voice_tools_configured ? "VOICE_TOOL_KEY configured" : "Set VOICE_TOOL_KEY on server", state.status.voice_tools_configured ? "good" : "warn")}</div><p class="hint">Point your voice agent tool webhook to the Tool URL below with header <code>Authorization: Bearer &lt;VOICE_TOOL_KEY&gt;</code> and <code>clinic_id: ${c.id}</code>. Supported actions: <code>info</code>, <code>availability</code>, and <code>request</code>.</p><div class="copy-row"><code id="voice-tool-url">${esc(voiceUrl)}</code><button type="button" class="secondary" data-action="copy-voice-url">Copy Tool URL</button></div><p class="hint voice-webhook-hint">Point your provider’s <strong>end-of-call / call-completed webhook</strong> to the Metering URL below to log duration, billable minutes, outcomes, and transcripts automatically in the <strong>Voice AI</strong> tab:</p><div class="copy-row"><code id="voice-webhook-url">${esc(voiceWebhookUrl)}</code><button type="button" class="secondary" data-action="copy-voice-webhook">Copy Metering URL</button></div></section><section class="panel"><div class="panel-heading"><div><h3>Growth scheduling</h3><p>Manage doctor-specific availability, service durations, and specialty presets.</p></div></div><div id="growth-catalog-content"><p class="hint">Loading Growth plan details…</p></div></section>${canManageStaff ? `<section class="panel"><div class="panel-heading"><h3>Clinic staff access</h3><button class="secondary" data-action="new-user">+ Add staff account</button></div><div id="users-list"></div></section>` : ""}${showPasswordPanel ? `<section class="panel password-panel"><h3>Change your password</h3><form id="password-form"><div class="form-grid"><label>Current password<input name="current" type="password" required autocomplete="current-password"></label><label>New password (16+ characters)<input name="new" type="password" required minlength="16" maxlength="128" autocomplete="new-password"></label></div><div class="form-actions"><button class="secondary">Change password & sign out</button></div></form></section>` : ""}`;
+    `<section class="panel"><div class="panel-heading"><div><h3>Approved clinic information</h3><p>This information guides patient replies and appointment availability.</p></div>${state.user.role === "admin" ? '<button class="secondary" data-action="new-clinic">+ Add workspace</button>' : ""}</div>${state.user.role === "receptionist" ? '<p class="hint">Ask the clinic owner to update settings.</p>' : `<form id="settings-form">${clinicFields(c)}<div class="form-actions"><button class="primary">Save clinic settings</button><p class="hint">Schedule changes affect new bookings. Review existing appointments separately.</p></div></form>`}</section><section class="panel"><div class="panel-heading"><div><h3>Embeddable Website Chat &amp; Lead Widget</h3><p>Paste this 1-line script before <code>&lt;/body&gt;</code> on the clinic’s website. Answers approved FAQs, captures callback leads directly into your <strong>Enquiries</strong> tab, and hands off to WhatsApp booking.</p></div>${pill(c.widget_enabled !== false ? "Widget active" : "Widget paused", c.widget_enabled !== false ? "good" : "warn")}</div><code id="widget-embed-code" class="embed-code">${esc(widgetSnippet)}</code><div class="actions"><button type="button" class="secondary" data-action="copy-widget-snippet">Copy 1-line embed snippet</button><button type="button" class="primary" data-action="preview-widget">Test widget live →</button></div></section><section class="panel"><h3>WhatsApp activation</h3><div class="setup-step"><span>1</span><div><strong>Connect the clinic’s number in Kapso</strong><p>Use the clinic-owned account. Save its phone number ID above.</p></div></div><div class="setup-step"><span>2</span><div><strong>Register the clinic webhook</strong><p>${state.status.kapso_sandbox ? "Choose Kapso events and select Message received. Use the HTTPS address of the sandbox webhook receiver." : "Use a Meta-format webhook and the signing secret configured on the server."}</p></div></div><div class="setup-step"><span>3</span><div><strong>${state.status.kapso_sandbox ? "Test with the activated phone" : "Approve the reminder template and test"}</strong><p>${state.status.kapso_sandbox ? "Send BOOK from the activated test phone and check for a reply. The sandbox supports text messages." : "Test booking, cancellation, staff takeover and message delivery with a staff phone and fictional details."}</p></div></div><div class="status-line">${pill(state.status.kapso_configured ? "Credentials entered" : "Credentials missing", "warn")}${pill(databaseLabel, databaseTone)}${pill(state.status.ai_mode)}</div></section><section class="panel"><div class="panel-heading"><div><h3>Inbound AI Voice Receptionist (Vapi / Bolna / Plivo)</h3><p>Connect your voice AI provider to check live slots, log booking requests with a 5-minute soft hold, and meter monthly call minutes.</p></div>${pill(state.status.voice_tools_configured ? "VOICE_TOOL_KEY configured" : "Set VOICE_TOOL_KEY on server", state.status.voice_tools_configured ? "good" : "warn")}</div><p class="hint">Point your voice agent tool webhook to the Tool URL below with header <code>Authorization: Bearer &lt;VOICE_TOOL_KEY&gt;</code> and <code>clinic_id: ${c.id}</code>. Supported actions: <code>info</code>, <code>availability</code>, and <code>request</code>.</p><div class="copy-row"><code id="voice-tool-url">${esc(voiceUrl)}</code><button type="button" class="secondary" data-action="copy-voice-url">Copy Tool URL</button></div><p class="hint voice-webhook-hint">Point your provider’s <strong>end-of-call / call-completed webhook</strong> to the Metering URL below to log duration, billable minutes, outcomes, and transcripts automatically in the <strong>Voice AI</strong> tab:</p><div class="copy-row"><code id="voice-webhook-url">${esc(voiceWebhookUrl)}</code><button type="button" class="secondary" data-action="copy-voice-webhook">Copy Metering URL</button></div></section><section class="panel"><div class="panel-heading"><div><h3>Growth scheduling</h3><p>Manage doctor-specific availability, service durations, and specialty presets.</p></div></div><div id="growth-catalog-content"><p class="hint">Loading Growth plan details…</p></div></section>${canManageStaff ? `<section class="panel"><div class="panel-heading"><h3>Clinic staff access</h3><button class="secondary" data-action="new-user">+ Add staff account</button></div><div id="users-list"></div></section>` : ""}${showPasswordPanel ? `<section class="panel password-panel"><h3>Change your password</h3>${passwordFormHtml()}</section>` : ""}`;
   renderGrowthCatalog();
   if (canManageStaff)
-    api("/api/users")
-      .then((users) => {
+    Promise.all([
+      api("/api/users"),
+      state.doctors?.length ? Promise.resolve(state.doctors) : api(`/api/doctors?clinic_id=${c.id}`),
+    ])
+      .then(([users, doctors]) => {
         if (!$("#users-list")) return;
+        const doctorNames = new Map((doctors || []).map((d) => [d.id, d.name]));
         $("#users-list").innerHTML = users
-          .map(
-            (u) =>
-              `<div class="list-row"><div><strong>${esc(u.username)}</strong>${u.email ? ` <small>${esc(u.email)}</small>` : ""}<p>${esc(u.role)} · clinic ${u.clinic_id ?? "all"} · ${u.active ? "active" : "disabled"}</p></div>${u.id !== state.user.id && u.active ? `<button class="danger" data-action="disable-user" data-id="${u.id}">Disable</button>` : ""}</div>`,
-          )
+          .map((u) => {
+            const linkedDoc =
+              u.role === "doctor"
+                ? u.doctor_id
+                  ? doctorNames.get(u.doctor_id) || `Doctor #${u.doctor_id}`
+                  : "All clinic doctors"
+                : "";
+            return `<div class="list-row"><div><strong>${esc(u.username)}</strong>${u.email ? ` <small>${esc(u.email)}</small>` : ""}<p>${esc(u.role)}${linkedDoc ? ` · ${esc(linkedDoc)}` : ""} · clinic ${u.clinic_id ?? "all"} · ${u.active ? "active" : "disabled"}</p></div>${u.id !== state.user.id && u.active ? `<button class="danger" data-action="disable-user" data-id="${u.id}">Disable</button>` : ""}</div>`;
+          })
           .join("");
       })
       .catch((e) => toast(e.message, true));
@@ -800,6 +991,114 @@ function renderWaitlist() {
       target.innerHTML = `<div class="table-wrap"><table><thead><tr><th>Patient</th><th>State</th><th>Offer</th><th>Joined</th><th></th></tr></thead><tbody>${entries.map((entry) => `<tr><td><strong>${esc(entry.name)}</strong><small>${esc(entry.contact)}</small></td><td>${pill(entry.status, entry.status === "waiting" ? "warn" : entry.status === "booked" ? "good" : "")}</td><td>${entry.offered_starts ? `${esc(stamp(entry.offered_starts))}<small>${esc(entry.doctor)} · ${esc(entry.service)} · expires ${esc(stamp(entry.expires))}</small>` : "—"}</td><td>${esc(stamp(entry.created))}</td><td>${["waiting", "offered"].includes(entry.status) ? `<button class="danger" data-action="cancel-waitlist" data-id="${entry.id}">Remove</button>` : ""}</td></tr>`).join("")}</tbody></table></div>`;
     })
     .catch((error) => toast(error.message, true));
+}
+
+function renderAdminMonitor() {
+  $("#content").innerHTML = `<div id="admin-monitor-body"><p class="panel" role="status">Loading platform monitor…</p></div>`;
+  refreshAdminMonitor().catch((e) => {
+    if ($("#admin-monitor-body")) {
+      $("#admin-monitor-body").innerHTML = `<div class="panel"><p role="alert">${esc(e.message)}</p><button type="button" class="secondary" data-action="refresh-admin">Try again</button></div>`;
+    }
+  });
+}
+
+async function refreshAdminMonitor() {
+  if (state.user?.role !== "admin" || state.view !== "admin") return;
+  const data = await api("/api/admin/overview");
+  if (state.view !== "admin") return;
+  const target = $("#admin-monitor-body");
+  if (!target) return;
+
+  const sys = data.system;
+  const t = data.totals;
+  const p = sys.persistence || {};
+  const problemTotal = t.failed_jobs + t.uncertain_jobs;
+  const actionNow = problemTotal + t.needs_attention;
+  if ($("#admin-alert-count")) {
+    $("#admin-alert-count").textContent = actionNow || "";
+  }
+
+  const healthPills = [
+    pill(
+      sys.database_healthy ? `DB: ${sys.database}` : `DB ERROR (${sys.database})`,
+      sys.database_healthy ? "good" : "bad",
+    ),
+    pill(
+      sys.worker_healthy ? "Worker online" : "Worker offline",
+      sys.worker_healthy ? "good" : "bad",
+    ),
+    pill(
+      sys.kapso_configured ? (sys.kapso_sandbox ? "Kapso sandbox" : "Kapso ready") : "Kapso unset",
+      sys.kapso_configured ? "good" : "warn",
+    ),
+  ].join(" ");
+
+  const topBar = `<section class="panel"><div class="panel-heading"><div><h3>Platform health</h3><div class="status-line">${healthPills}</div></div><div class="actions"><button type="button" class="secondary" data-action="refresh-admin">Refresh</button><button type="button" class="secondary" data-view="leads">Sales enquiries (${t.sales_leads_open})</button><button type="button" class="primary" data-action="new-clinic">+ Add clinic</button></div></div></section>`;
+
+  const metricsHtml = `<div class="metrics">${[
+    ["Needs action now", actionNow, problemTotal ? `${problemTotal} failed/uncertain sends · ${t.needs_attention} chats` : `${t.needs_attention} chats waiting for staff`],
+    ["Live clinics", `${t.live_clinics} / ${t.clinics}`, `${t.paused_clinics} paused`],
+    ["Active MRR", money(t.mrr_inr), "Active plans + voice (excl. GST)"],
+    ["Bookings today", t.live_appointments_today, `${t.live_appointments_30d} in last 30d · ${t.open_enquiries} open enq`],
+  ]
+    .map(([l, v, s]) => `<div class="metric"><p>${esc(l)}</p><strong>${esc(v)}</strong><small>${esc(s)}</small></div>`)
+    .join("")}</div>`;
+
+  const clinicAlerts = data.clinics.filter(
+    (c) => !c.enabled || !c.number_id || c.needs_attention > 0 || c.failed_jobs + c.uncertain_jobs > 0,
+  );
+  const actionSection =
+    data.problem_jobs.length || clinicAlerts.length
+      ? `<section class="panel"><div class="panel-heading"><div><h3>Needs attention (80/20 action queue)</h3><p>Only items blocking patient replies, bookings, or go-live.</p></div>${pill(`${data.problem_jobs.length + clinicAlerts.length} item(s)`, "warn")}</div>${
+          data.problem_jobs.length
+            ? `<div class="table-wrap"><table><thead><tr><th>Clinic</th><th>Issue</th><th>Error</th><th>Action</th></tr></thead><tbody>${data.problem_jobs
+                .slice(0, 10)
+                .map(
+                  (j) =>
+                    `<tr><td><strong>${esc(j.clinic_name)}</strong></td><td>${pill(`${j.kind} ${j.status}`, j.status === "uncertain" ? "warn" : "bad")}</td><td>${esc(j.error || "—")}</td><td class="actions"><button type="button" class="secondary" data-action="admin-open-clinic" data-id="${j.clinic_id}" data-target-view="delivery">Inspect</button><button type="button" class="quiet" data-action="admin-retry-job" data-id="${j.id}" data-status="${esc(j.status)}">Retry</button></td></tr>`,
+                )
+                .join("")}</tbody></table></div>`
+            : ""
+        }${
+          clinicAlerts.length
+            ? `<div class="table-wrap"><table><thead><tr><th>Clinic</th><th>Attention reason</th><th>Action</th></tr></thead><tbody>${clinicAlerts
+                .map((c) => {
+                  const reasons = [];
+                  if (!c.number_id) reasons.push("No WhatsApp number");
+                  if (!c.enabled) reasons.push("Automation paused");
+                  if (c.needs_attention) reasons.push(`${c.needs_attention} chat(s) need reply`);
+                  return `<tr><td><strong>${esc(c.name)}</strong></td><td>${esc(reasons.join(" · "))}</td><td class="actions"><button type="button" class="secondary" data-action="admin-open-clinic" data-id="${c.id}" data-target-view="${c.needs_attention ? "inbox" : "setup"}">${c.needs_attention ? "Open inbox" : "Finish setup"}</button></td></tr>`;
+                })
+                .join("")}</tbody></table></div>`
+            : ""
+        }</section>`
+      : `<section class="panel"><div class="panel-heading"><div><h3>All clinics healthy</h3><p>Zero failed sends, zero stalled chats, and all clinics are live.</p></div>${pill("All clear", "good")}</div></section>`;
+
+  const clinicsHtml = `<section class="panel"><div class="panel-heading"><div><h3>Clinics (${data.clinics.length})</h3><p>Status, templates, and live bookings per clinic.</p></div></div>${
+    data.clinics.length
+      ? `<div class="table-wrap"><table><thead><tr><th>Clinic &amp; Plan</th><th>WhatsApp</th><th>Bookings &amp; Enq</th><th>Actions</th></tr></thead><tbody>${data.clinics
+          .map((c) => {
+            const pilotInfo = c.pilot_end
+              ? ` · ends ${new Date(c.pilot_end * 1000).toLocaleDateString("en-IN")}`
+              : "";
+            return `<tr><td><strong>${esc(c.name)}</strong><small>${esc(c.plan)} (${money(c.monthly_fee)}/mo${esc(pilotInfo)})</small></td><td>${c.enabled ? pill("Live", "good") : pill("Paused", "warn")}<small>${c.templates_approved_count}/4 templates · ${c.messages_this_month}/${c.monthly_limit} msgs</small></td><td><strong>${c.live_bookings_today}</strong> today · ${c.live_bookings_30d} (30d)<small>${c.attended_30d} attended · ${c.open_enquiries} open enq</small></td><td class="actions"><button type="button" class="secondary" data-action="admin-open-clinic" data-id="${c.id}" data-target-view="overview">Open</button><button type="button" class="quiet" data-action="admin-open-clinic" data-id="${c.id}" data-target-view="setup">Setup</button>${c.enabled ? `<button type="button" class="danger" data-action="admin-pause-clinic" data-id="${c.id}">Pause</button>` : ""}</td></tr>`;
+          })
+          .join("")}</tbody></table></div>`
+      : empty("No clinics yet", "Click Add clinic above to onboard your first clinic.")
+  }</section>`;
+
+  const detailsHtml = `<section class="panel"><details><summary><strong>System internals &amp; recent audit log (${data.recent_audits.length})</strong></summary><p class="hint">Mode: ${esc(sys.mode)} · Retention: ${esc(sys.retention_days)}d · Active sessions: ${esc(sys.active_sessions)} · DB flushes: ${esc(p.flushes ?? 0)} · Full rewrites: ${esc(p.fullRewrites ?? 0)} · Last flush: ${esc(p.lastFlushMs ?? 0)} ms (${esc(p.lastRowsWritten ?? 0)} rows)</p>${
+    data.recent_audits.length
+      ? `<div class="table-wrap"><table><thead><tr><th>Time</th><th>Scope</th><th>Actor</th><th>Action</th><th>Target</th></tr></thead><tbody>${data.recent_audits
+          .map(
+            (a) =>
+              `<tr><td>${esc(stamp(a.created))}</td><td><strong>${esc(a.clinic_name)}</strong></td><td>${esc(a.actor)}</td><td><code>${esc(a.action)}</code></td><td>${esc(a.target)}</td></tr>`,
+          )
+          .join("")}</tbody></table></div>`
+      : empty("No audit events yet")
+  }</details></section>`;
+
+  target.innerHTML = `${topBar}${metricsHtml}${actionSection}${clinicsHtml}${detailsHtml}`;
 }
 
 function renderLeads() {
@@ -1391,9 +1690,38 @@ function renderReports() {
   const copilotPanel = canCopilot
     ? `<section class="panel"><div class="panel-heading"><div><h3>Owner reporting copilot</h3><p>Ask questions about today’s bookings, conversion rates, busiest doctor, overdue follow-ups, voice minutes, or patient reviews. Backed strictly by verified clinic records (read-only).</p></div>${pill("Clinic-scoped", "good")}</div><form id="copilot-form" class="copilot-form"><input name="question" id="copilot-input" placeholder="Ask e.g. How many voice minutes have we used? or Appointments today?" required maxlength="400" aria-label="Ask reporting copilot"><button class="primary">Ask</button></form><div class="chips">${["Appointments today", "Enquiry conversion rate", "Busiest doctor this month", "Overdue follow-ups", "Patient review rating", "Voice AI minutes used", "Cancellation & no-show rate"].map((q) => `<button type="button" class="chip" data-action="copilot-chip" data-question="${esc(q)}">${esc(q)}</button>`).join("")}</div><div id="copilot-result"></div></section>`
     : "";
-  $("#content").innerHTML = `${copilotPanel}<section class="panel"><div class="panel-heading"><div><h3>How the clinic is doing</h3><p>Operational counts from live records. Demo data is never included.</p></div><button class="secondary" data-action="export-report">Export CSV</button></div><div class="toolbar"><select id="report-period" aria-label="Report period">${PERIOD_OPTIONS.map(([k, v]) => `<option value="${k}" ${r.period === k ? "selected" : ""}>${v}</option>`).join("")}</select><input id="report-start" type="date" aria-label="Start date" value="${esc(r.start)}" ${r.period === "custom" ? "" : "hidden"}><input id="report-end" type="date" aria-label="End date" value="${esc(r.end)}" ${r.period === "custom" ? "" : "hidden"}></div></section><div id="report-body">Loading report…</div>`;
+  $("#content").innerHTML = `${copilotPanel}<section class="panel"><div class="panel-heading"><div><h3>How the clinic is doing</h3><p>Operational counts from live records. Demo data is never included.</p></div><div class="actions"><button class="primary" type="button" data-action="copy-weekly-summary">Copy 1-page WhatsApp summary</button><button class="secondary" type="button" data-action="print-report">Print / PDF</button><button class="secondary" data-action="export-report">Export CSV</button></div></div><div class="toolbar"><select id="report-period" aria-label="Report period">${PERIOD_OPTIONS.map(([k, v]) => `<option value="${k}" ${r.period === k ? "selected" : ""}>${v}</option>`).join("")}</select><input id="report-start" type="date" aria-label="Start date" value="${esc(r.start)}" ${r.period === "custom" ? "" : "hidden"}><input id="report-end" type="date" aria-label="End date" value="${esc(r.end)}" ${r.period === "custom" ? "" : "hidden"}></div></section><div id="report-body">Loading report…</div>`;
   paintCopilotResult();
   refreshReport().catch((e) => toast(e.message, true));
+}
+function buildWeeklySummaryText() {
+  const d = state.performance;
+  if (!d || !state.clinic) return "";
+  const e = d.enquiries,
+    a = d.attendance,
+    b = d.bookings,
+    m = d.messaging;
+  const lines = [
+    `*${state.clinic.name} — Front Desk Summary (${d.period.label})*`,
+    `• Enquiries: ${e.total} (${e.booked} booked · ${rate(e.conversion_rate)} conversion)`,
+    `• Bookings made: ${b.made} (${b.whatsapp} WhatsApp · ${b.staff} phone/walk-in)`,
+    `• Attended: ${a.attended} (${rate(a.attendance_rate)}) · No-shows: ${a.no_shows} (${rate(a.no_show_rate)})`,
+    `• Overdue follow-ups now: ${e.overdue_followups}`,
+    `• Delivery issues: ${m.failed} failed · ${m.uncertain} uncertain`,
+  ];
+  if (d.comparison && Object.keys(d.comparison).length) {
+    lines.push("• Baseline comparison:");
+    if (d.comparison.no_show_percent) {
+      const c = d.comparison.no_show_percent;
+      lines.push(`  - No-show rate: ${c.baseline}% before → ${c.current}% now (${c.change > 0 ? "+" : ""}${c.change}%)`);
+    }
+    if (d.comparison.bookings_per_week) {
+      const c = d.comparison.bookings_per_week;
+      lines.push(`  - Bookings/wk: ${c.baseline} before → ${c.current} now (${c.change > 0 ? "+" : ""}${c.change})`);
+    }
+  }
+  lines.push("_Operational counts from Jyutrix live records (excludes demo data)._");
+  return lines.join("\n");
 }
 async function exportReport() {
   const token = await getClerkToken();
@@ -1418,7 +1746,7 @@ async function exportReport() {
 
 function renderDemo() {
   $("#content").innerHTML =
-    `<section class="panel"><div class="panel-heading"><div><h3>Try a patient conversation</h3><p>Same booking engine, separate demo records. No WhatsApp messages are sent.</p></div>${pill("Demo only", "warn")}</div><form id="demo-form"><div class="form-grid"><label>Patient name<input name="name" value="Demo patient" required></label><label>Demo contact<input name="contact" value="919999000001" required></label></div><div class="demo-chat" id="demo-chat">Send BOOK → choose 1 → send YES (or send TOKEN → choose 1 for queue mode). No booking is created until confirmation.</div><div class="demo-quick">${["Hello", "BOOK", "TOKEN", "1", "YES", "FEES", "RESCHEDULE", "CANCEL", "STAFF", "STOP", "START"].map((t) => `<button type="button" class="secondary" data-action="demo-quick" data-text="${t}">${t}</button>`).join("")}</div><div class="form-actions"><input name="text" placeholder="Type a patient message…" required maxlength="4000" aria-label="Demo patient message"><button class="primary">Send</button></div></form><p class="hint">The prototype recognizes selected Telugu/Hindi phrases; replies currently use English. Full translated conversation quality requires separate acceptance testing.</p></section>`;
+    `<section class="panel"><div class="panel-heading"><div><h3>Try a patient conversation</h3><p>Same booking engine, separate demo records. No WhatsApp messages are sent.</p></div><div class="actions"><button type="button" class="secondary" data-action="simulate-missed-call">Simulate missed call →</button>${pill("Demo only", "warn")}</div></div><form id="demo-form"><div class="form-grid"><label>Patient name<input name="name" value="Demo patient" required></label><label>Demo contact<input name="contact" value="919999000001" required></label></div><div class="demo-chat" id="demo-chat">Send BOOK → choose 1 → send YES (or send TOKEN → choose 1 for queue mode). No booking is created until confirmation.</div><div class="demo-quick">${["Hello", "BOOK", "TOKEN", "1", "YES", "FEES", "RESCHEDULE", "CANCEL", "STAFF", "STOP", "START"].map((t) => `<button type="button" class="secondary" data-action="demo-quick" data-text="${t}">${t}</button>`).join("")}</div><div class="form-actions"><input name="text" placeholder="Type a patient message…" required maxlength="4000" aria-label="Demo patient message"><button class="primary">Send</button></div></form><p class="hint">The prototype recognizes selected Telugu/Hindi phrases; replies currently use English. Full translated conversation quality requires separate acceptance testing.</p></section>`;
 }
 function modal(title, html) {
   $("#modal-title").textContent = title;
@@ -1440,7 +1768,8 @@ async function newAppointment(moveId = null) {
     toast("Add an active doctor and service before booking", true);
     return;
   }
-  const doctorId = a?.doctor_id || activeDoctors[0].id;
+  const lockedDoctorId = state.user?.role === "doctor" ? state.user.doctor_id || null : null;
+  const doctorId = lockedDoctorId || a?.doctor_id || activeDoctors[0].id;
   const serviceId = a?.service_id || activeServices[0].id;
   const slots = await api(`/api/availability?clinic_id=${clinicId}&doctor_id=${doctorId}&service_id=${serviceId}`);
   modal(
@@ -1485,7 +1814,7 @@ function exportCSV() {
   };
   const rows = [
     ["id", "name", "contact", "date", "status", "source", "paid_amount"],
-    ...state.appts.map((a) => [
+    ...scopedAppointments().map((a) => [
       a.id,
       a.name,
       a.contact,
@@ -1647,12 +1976,26 @@ document.addEventListener("click", async (event) => {
       toast("Retry queued");
     } else if (action === "add-faq")
       $("#faq-rows").insertAdjacentHTML("beforeend", faqRow());
-    else if (action === "remove-faq") button.closest(".faq-row").remove();
-    else if (action === "new-user")
+    else if (action === "import-knowledge") {
+      modal(
+        "Draft FAQs from clinic notes",
+        `<form id="knowledge-import-form"><p class="hint">Paste brochure text, website details, preparation instructions, or Q&amp;A notes. Drafts are added to the form for your review—nothing is published until you click Save.</p><label>Clinic notes<textarea name="text" rows="8" required minlength="10" maxlength="8000" placeholder="Example:&#10;Q: Do you accept dental insurance?&#10;A: Yes, we provide itemized bills for reimbursement.&#10;&#10;Parking: Free basement parking available behind Pillar 42."></textarea></label><div class="form-actions"><button class="primary">Extract draft FAQs →</button></div></form>`,
+      );
+    } else if (action === "remove-faq") button.closest(".faq-row").remove();
+    else if (action === "change-password") {
+      if (state.view === "settings" && $("#password-form")) {
+        $("#password-form [name=current]")?.focus();
+        return;
+      }
+      modal("Change your password", passwordFormHtml());
+    }
+    else if (action === "new-user") {
+      const doctorOpts = (state.doctors || []).filter((d) => d.active);
       modal(
         "Add clinic staff",
-        `<form id="user-form"><div class="form-grid"><label>Username<input name="username" required minlength="3"></label><label>Work email (for Clerk sign-in)<input name="email" type="email" placeholder="reception@clinic.com"></label>${authConfig.clerk_enabled ? "" : `<label>Temporary password<input name="password" type="password" required minlength="16" autocomplete="new-password"></label>`}<label>Role<select name="role"><option value="receptionist">Receptionist</option><option value="owner">Owner</option></select></label></div><div class="form-actions"><button class="primary">Create account</button></div><p class="hint">Account is restricted to ${esc(state.clinic.name)}.${authConfig.clerk_enabled ? " When they sign up in Clerk with this email, they automatically join your clinic." : " Share credentials securely; staff can change their password after login."}</p></form>`,
+        `<form id="user-form"><div class="form-grid"><label>Username<input name="username" required minlength="3"></label><label>Work email (for Clerk sign-in)<input name="email" type="email" placeholder="reception@clinic.com"></label>${authConfig.clerk_enabled ? "" : `<label>Temporary password<input name="password" type="password" required minlength="16" autocomplete="new-password"></label>`}<label>Role<select name="role"><option value="receptionist">Receptionist</option><option value="doctor">Doctor</option><option value="owner">Owner</option></select></label>${doctorOpts.length ? `<label>Link to doctor profile (for Doctor role)<select name="doctor_id"><option value="">All clinic doctors</option>${doctorOpts.map((d) => `<option value="${d.id}">${esc(d.name)}</option>`).join("")}</select></label>` : ""}</div><div class="form-actions"><button class="primary">Create account</button></div><p class="hint">Account is restricted to ${esc(state.clinic.name)}.${authConfig.clerk_enabled ? " When they sign up in Clerk with this email, they automatically join your clinic." : " Share credentials securely; staff can change their password after login."}</p></form>`,
       );
+    }
     else if (action === "disable-user") {
       if (!confirm("Disable this staff account and revoke its sessions?"))
         return;
@@ -1780,6 +2123,12 @@ document.addEventListener("click", async (event) => {
       }
     } else if (action === "refresh-queue") {
       await refreshQueue();
+    } else if (action === "refresh-doctor-view") {
+      await refreshDoctorView();
+    } else if (action === "doctor-today") {
+      state.doctorDate = "";
+      await refreshDoctorView();
+      $("#doctor-view-date")?.focus();
     } else if (action === "queue-today") {
       state.queueDate = "";
       await refreshQueue();
@@ -1807,12 +2156,14 @@ document.addEventListener("click", async (event) => {
       const sessionId = button.dataset.session || "morning";
       const clinicId = state.clinic.id;
       const date = state.queue?.date || clinicTodayStr();
+      const expectedDate = state.view === "doctor" ? state.doctorDate || clinicTodayStr() : state.queueDate || clinicTodayStr();
       button.disabled = true;
       try {
         const res = await post("/api/queue/next", { clinic_id: clinicId, session_id: sessionId, date });
-        if (state.view !== "queue" || state.clinic?.id !== clinicId || date !== (state.queueDate || clinicTodayStr())) return;
+        if (!["queue", "doctor"].includes(state.view) || state.clinic?.id !== clinicId || date !== expectedDate) return;
         state.queue = res.board;
-        paintQueue();
+        if (state.view === "doctor") paintDoctorView();
+        else paintQueue();
         toast(res.serving
           ? `Now serving token #${res.serving.token_number} (${res.serving.patient_name})`
           : "Visit completed. No one waiting.");
@@ -1826,10 +2177,72 @@ document.addEventListener("click", async (event) => {
         method: "PATCH",
         body: JSON.stringify({ status }),
       });
-      await refreshQueue();
+      if (state.view === "doctor") await refreshDoctorView();
+      else await refreshQueue();
       toast(`Token marked ${status}`);
     } else if (action === "refresh-recalls") {
       await refreshRecalls();
+    } else if (action === "simulate-missed-call") {
+      const form = $("#demo-form");
+      const name = form?.querySelector("[name=name]")?.value || "Demo caller";
+      const contact = form?.querySelector("[name=contact]")?.value || "919999000001";
+      const res = await post(`/api/clinics/${state.clinic.id}/missed-call/simulate`, {
+        caller_name: name,
+        caller_phone: contact,
+      });
+      if ($("#demo-chat")) {
+        $("#demo-chat").textContent =
+          `[Missed call from ${name} (${contact})]\n\nAuto-WhatsApp reply: ${res.reply_preview || "Paused or opted out (" + res.whatsapp_status + ")"}\n\nNext: reply BOOK or FEES below to continue as this patient.`;
+      }
+      toast("Missed call simulated");
+    } else if (action === "copy-weekly-summary") {
+      const text = buildWeeklySummaryText();
+      if (!text) {
+        toast("Report is still loading", true);
+        return;
+      }
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text).catch(() => {});
+      }
+      modal(
+        "Weekly 1-page doctor summary",
+        `<p class="hint">Ready to paste into the clinic owner’s WhatsApp. Copied to clipboard where supported.</p><textarea class="full" rows="10" readonly>${esc(text)}</textarea>`,
+      );
+      toast("Weekly summary ready");
+    } else if (action === "print-report" || action === "print-doctor-day") {
+      window.print();
+    } else if (action === "refresh-admin") {
+      await refreshAdminMonitor();
+    } else if (action === "admin-open-clinic") {
+      const targetView = button.dataset.targetView || "overview";
+      const found = state.clinics.find((c) => c.id === id);
+      if (found) {
+        state.clinic = found;
+        $("#clinic-select").value = String(found.id);
+      }
+      state.view = targetView;
+      await load();
+    } else if (action === "admin-pause-clinic") {
+      if (!confirm("Pause WhatsApp automation for this clinic?")) return;
+      await post(`/api/clinics/${id}/pause-automation`);
+      await launch();
+      state.view = "admin";
+      renderView();
+      toast("Clinic automation paused");
+    } else if (action === "admin-retry-job") {
+      const st = button.dataset.status;
+      if (
+        !confirm(
+          st === "uncertain"
+            ? "Did you verify in Kapso that this message was NOT sent?"
+            : "Retry this failed job now?",
+        )
+      ) {
+        return;
+      }
+      await post(`/api/jobs/${id}/retry`, { reviewed_provider_logs: true });
+      await refreshAdminMonitor();
+      toast("Retry queued");
     } else if (action === "export-report") await exportReport();
     else if (action === "export") exportCSV();
   } catch (e) {
@@ -1993,6 +2406,18 @@ document.addEventListener("submit", async (event) => {
       $("#demo-chat").textContent =
         `You: ${d.text}\n\nReception: ${r.reply || "Staff has control; automated replies are paused."}\n\nConversation mode: ${r.mode}`;
       form.querySelector("[name=text]").value = "";
+    } else if (form.id === "knowledge-import-form") {
+      const text = form.querySelector("[name=text]").value;
+      const res = await post(`/api/clinics/${state.clinic.id}/knowledge/draft`, { text });
+      if (!res.drafts?.length) {
+        toast("No Q&A pairs found — try formatting as 'Q: ... A: ...' or 'Topic: details'", true);
+        return;
+      }
+      for (const item of res.drafts) {
+        $("#faq-rows").insertAdjacentHTML("beforeend", faqRow(item));
+      }
+      $("#modal").close();
+      toast(`Added ${res.drafts.length} draft FAQ(s) — review and click Save clinic`);
     } else if (form.id === "user-form") {
       await post("/api/users", {
         ...Object.fromEntries(new FormData(form)),
@@ -2003,6 +2428,7 @@ document.addEventListener("submit", async (event) => {
       toast("Staff account created");
     } else if (form.id === "password-form") {
       await post("/api/auth/password", Object.fromEntries(new FormData(form)));
+      if ($("#modal").open) $("#modal").close();
       showLogin();
       toast("Password changed. Sign in again.");
     } else if (form.id === "followup-form") {
@@ -2130,6 +2556,10 @@ document.addEventListener("change", async (event) => {
     if (event.target.id === "queue-date") {
       state.queueDate = event.target.value;
       await refreshQueue();
+    }
+    if (event.target.id === "doctor-view-date") {
+      state.doctorDate = event.target.value;
+      await refreshDoctorView();
     }
     if (event.target.id === "recall-kind") {
       state.recallKind = event.target.value;

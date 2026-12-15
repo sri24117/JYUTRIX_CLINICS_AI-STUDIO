@@ -377,6 +377,9 @@ export function available(
   const daysToScan = target === today ? 14 : 1;
   const opening = hhmmToMins(doctor.schedule.open);
   const closing = hhmmToMins(doctor.schedule.close);
+  if (!Number.isFinite(service.duration) || service.duration <= 0) {
+    return [];
+  }
 
   for (let offset = 0; offset < daysToScan; offset++) {
     const dayStr = addDaysDateStr(target, offset);
@@ -445,7 +448,7 @@ export function dayTimeline(
 
   const opening = hhmmToMins(schedule.open);
   const closing = hhmmToMins(schedule.close);
-  const duration = service.duration;
+  const duration = Number.isFinite(service.duration) && service.duration > 0 ? service.duration : 30;
   const slots: TimelineSlot[] = [];
 
   for (let mins = opening; mins + duration <= closing; mins += duration) {

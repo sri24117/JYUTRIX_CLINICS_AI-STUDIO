@@ -458,12 +458,20 @@ export async function runWorkerTick(): Promise<void> {
     for (const job of dueJobs) {
       if (!["pending", "retry"].includes(job.status) || !db.jobs.includes(job)) continue;
       savePending = true;
+      // A tick can take minutes when many sends wait on Kapso; keep showing the worker is alive.
+      db.workerHeartbeat = nowSec();
       try {
         await processJob(job);
       } catch (err: any) {
         if (job.kind === "inbound" && job.status === "dispatching") {
           job.status = "failed";
           job.error = String(err?.message || err || "Inbound processing error").slice(0, 300);
+          // The patient got no automatic reply, so make sure staff see the conversation.
+          const contact = String(job.payload?.contact || "");
+          const thread = db.threads.find(
+            (t) => t.clinic_id === job.clinic_id && t.channel === "whatsapp" && t.contact === contact,
+          );
+          if (thread) thread.attention = "A patient message could not be handled automatically. Please reply from the inbox.";
         }
         console.error(`[Jyutrix Worker] Job #${job.id} error:`, err);
       }

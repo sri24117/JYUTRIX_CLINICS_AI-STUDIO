@@ -867,6 +867,12 @@ export function tryStaffCommand(
     if (!appt) {
       return `No active booking or block found at ${readable(clinic, parsed.starts)}.`;
     }
+    // UNBLOCK only frees desk blocks and walk-ins made by staff. A patient's own booking must be
+    // cancelled from the workspace (or by the patient), so the patient is told and nothing is lost.
+    const isStaffBlock = appt.request_key.startsWith("staff-wa:") || appt.request_key.startsWith("quick-block:");
+    if (!isStaffBlock) {
+      return `${readable(clinic, parsed.starts)} is a patient booking (${appt.name}), not a block. Cancel it from the clinic workspace so the patient is told.`;
+    }
     appt.status = "cancelled";
     cancelReminders(appt);
     offerWaitlistForSlot(clinic, appt.starts, appt.doctor_id, appt.service_id, false);

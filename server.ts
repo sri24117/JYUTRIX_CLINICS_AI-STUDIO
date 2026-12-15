@@ -98,6 +98,9 @@ import { BUSINESS_TYPES, WORKFLOWS, bookingMode, readWorkspaceSetup } from "./sr
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FRONTEND_DIR = path.resolve(__dirname, "frontend");
+// Minimum length for passwords people choose themselves. Login is rate-limited per IP.
+const MIN_PASSWORD_LENGTH = 8;
+const MAX_PASSWORD_LENGTH = 128;
 const PAGE_CSP = [
   "default-src 'self'",
   "base-uri 'self'",
@@ -729,8 +732,8 @@ app.post(
     if (username.length < 3 || username.length > 100) {
       throw new HttpError(422, "Username or email must be 3–100 characters");
     }
-    if (password.length < 12 || password.length > 128) {
-      throw new HttpError(422, "Password must be at least 12 characters");
+    if (password.length < MIN_PASSWORD_LENGTH || password.length > MAX_PASSWORD_LENGTH) {
+      throw new HttpError(422, `Password must be ${MIN_PASSWORD_LENGTH}–${MAX_PASSWORD_LENGTH} characters`);
     }
     if (db.users.some((u) => u.username === username || (email && u.email === email))) {
       throw new HttpError(409, "An account with this username or email already exists");
@@ -806,8 +809,8 @@ app.post(
     if (!verifyPassword(current, user.password_hash)) {
       throw new HttpError(401, "Current password incorrect");
     }
-    if (nextPass.length < 16 || nextPass.length > 128) {
-      throw new HttpError(422, "New password must be between 16 and 128 characters");
+    if (nextPass.length < MIN_PASSWORD_LENGTH || nextPass.length > MAX_PASSWORD_LENGTH) {
+      throw new HttpError(422, `New password must be between ${MIN_PASSWORD_LENGTH} and ${MAX_PASSWORD_LENGTH} characters`);
     }
     user.password_hash = hashPassword(nextPass);
     for (const [k, s] of db.sessions.entries()) {
@@ -1177,8 +1180,13 @@ app.post(
     const username = String(b.username || email || "").trim();
     const password = String(b.password || (isClerkEnabled() ? crypto.randomBytes(24).toString("hex") : ""));
     const role = String(b.role || "receptionist");
-    if (username.length < 3 || password.length < 16 || !["owner", "receptionist", "doctor"].includes(role)) {
-      throw new HttpError(422, "Valid username, 16+ char password, and role are required");
+    if (
+      username.length < 3 ||
+      password.length < MIN_PASSWORD_LENGTH ||
+      password.length > MAX_PASSWORD_LENGTH ||
+      !["owner", "receptionist", "doctor"].includes(role)
+    ) {
+      throw new HttpError(422, `Valid username, ${MIN_PASSWORD_LENGTH}+ character password, and role are required`);
     }
     let doctorId: number | null = null;
     if (role === "doctor" && b.doctor_id !== undefined && b.doctor_id !== null && String(b.doctor_id) !== "") {
